@@ -34,7 +34,7 @@ namespace FluentWinForms.Core
             // de 500 ms) y se programa un repintado de recuperación: un fallo
             // transitorio no degrada el control a un motor GDI feo ni lo deja
             // vacío para siempre. En el diseñador no se pinta ni se reintenta.
-            if (!_isRenderable || _gdiWrapper == null || _skCanvas == null || _skBitmap == null)
+            if (!_isRenderable || _presentationBitmap == null || _skCanvas == null || _skBitmap == null)
             {
                 if (!DesignMode)
                 {
@@ -168,9 +168,9 @@ namespace FluentWinForms.Core
                 // Presentación zero-copy de los píxeles de Skia (blit 1:1,
                 // sin dibujo GDI): es el único punto de contacto con el
                 // paint de WinForms, requerido por la arquitectura HWND.
-                if (_gdiWrapper != null)
+                if (_presentationBitmap != null)
                 {
-                    e.Graphics.DrawImageUnscaled(_gdiWrapper, 0, 0);
+                    e.Graphics.DrawImageUnscaled(_presentationBitmap, 0, 0);
                 }
 
                 // Paint exitoso: cancela un reintento pendiente para no

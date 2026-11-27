@@ -5,24 +5,25 @@
 
 ---
 
-## ESTADO ACTUAL (2026-11-25)
+## ESTADO ACTUAL (2026-11-26)
 
-- **Rama:** `feature/estabilizacion` (sin push); `main` intacta. HEAD incluye la reorganización
-  (`32523ba`); el commit de esta limpieza retira `UseSkia`/`DpiTrace`.
+- **Rama:** `feature/estabilizacion` sincronizada con `origin` en `8b66e49`; `main` intacta.
 - **Funcional cerrado:** None, Blur y Acrylic funcionan; glow solucionado (`a0b6fb8`); RAM
-  estable. El Blur por GPU (`42acd5d`) se percibe a ~30 fps frente a Acrylic: **pulir otro día**
-  (decisión explícita del usuario, no tocar ahora).
+  estable. El Blur por GPU (`42acd5d`) usa D3D11 hardware + Direct2D GaussianBlur. El "~30 fps"
+  al mover era un throttle explícito (`BackdropIntervalMs = 33` en `OnMoveBegin`/
+  `OnMoveActivity`), no la GPU: ahora sigue el refresco del monitor.
 - **Render Skia-only** (`02d24df`): sin fallback GDI en controles, borde ni glow; Acrylic intacto.
 - **Limpieza:** código muerto fuera (`476bb92`), proyecto reorganizado (`32523ba`), API no-op
-  `UseSkia`/`UseSkiaGraphics` + andamiaje `DpiTrace` eliminados (`ff4138b`) y automatizados
-  `AutoSetBlackBackground` + overlay de glow (ver secciones).
+  `UseSkia`/`UseSkiaGraphics` + andamiaje `DpiTrace` eliminados (`ff4138b`), automatizados
+  `AutoSetBlackBackground` + overlay de glow (`0bbfe79`) y corregido el fondo del diseñador al
+  volver a `None` (`8b66e49`).
 - **`app.manifest` se conserva:** sin `supportedOS` Win10/11, Windows aplica compatibilidad Win7
   y `CreateWindowEx` rechaza `WS_EX_LAYERED` en ventanas hijas (error 87); el overlay Skia lo
   necesita. También declara Common-Controls v6.
 - **Harness:** 50 ciclos con `FWF_OVERLAY_STRESS=1 FWF_BACKDROP=Blur`: `fallos=0 skips=1`,
-  Private 49→40 MB, GDI 24→24, handles 420→420.
-- **Archivos del usuario:** `Form1.Designer.cs`, `Form1.resx`, `opencode.json`, `.opencode/` no
-  se tocan ni se commitean.
+  Private 49→45 MB, GDI 24→24, handles 420→420.
+- **Archivos del usuario:** `Form1.Designer.cs`, `Form1.resx`, `opencode.json`, `.opencode/`
+  ya están commiteados por el usuario (`c38981a`); los agentes no los modifican sin pedido.
 
 ### Decisiones nuevas (2026-11-19, históricas)
 
@@ -30,10 +31,13 @@
    no se mejora ni se usa para efectos CSS-like (el usuario prioriza Skia).
 2. **No composición GDI+ del glow.** Nada de `Bitmap`/`Graphics.DrawImage` para halos sobre
    controles Skia; si se retoma el overflow CSS, será un overlay/superficie 100 % Skia.
-3. **Backdrop CPU aceptado.** 15–17 fps y ~41 MB son el estado actual; no se persigue GPU/DWM
-   salvo pedido explícito.
+3. ~~**Backdrop CPU aceptado.**~~ **Superado (2026-11-26):** el blur ya es GPU (D3D11 +
+   Direct2D GaussianBlur); el usuario pidió adaptarlo al refresco (120 Hz) y priorizar calidad
+   en Win10/11. El coste real está en captura/readback y repintado, no en la GPU.
 4. **Validación visual del usuario** para todo cambio de render; los agentes no ven la pantalla.
 5. **Commit solo con `@revisor` + `@rompedor` APROBADO**, un commit por cambio, y avisar antes.
+   **Excepción 2026-11-26:** el usuario pidió no usar `@rompedor` (coste de tokens) y hacer él
+   las pruebas; se compila y se revisa el diff antes de cada commit.
 
 ### Pendientes priorizados
 
@@ -41,9 +45,9 @@
 2. ~~Infraestructura: harness, slnx, controles reales~~ (hecho: `b3150cb`).
 3. ~~Skia rápido: translate/escala, badge, ripple~~ (hecho: `d8d650d` + `0c49546`).
 4. ~~Skia medio: hit-test~~ (hecho: `d8d650d`; queda ampliar tests de esquina/clamp).
-5. **Skia grande:** ~~overlay Skia único para glow CSS con overflow (sin GDI)~~ (prototipo
-   commiteado `f0fd531`, opt-in; funcionando en la demo con `app.manifest`, validación visual
-   final del usuario pendiente; coste medido en el harness).
+5. **Skia grande:** ~~overlay Skia único para glow CSS con overflow (sin GDI)~~ (hecho:
+   `Enabled=true` por defecto + auto-attach en `0bbfe79`; validación visual final del usuario
+   pendiente; coste medido en el harness).
 6. ~~**Nodos desprendidos:** liberar cachés al quitar/reemplazar nodos del árbol.~~
    (hecho en el 3.er diseño: `ReleaseReconstructibleCaches`, `VisualNode` con `except`,
    suscripciones recursivas y limpieza de hover/pressed/ripple; ver sección).
@@ -51,6 +55,31 @@
    alpha de ripple por píxel y escala del control en VisualNode: hechos en
    `TEST: alpha del ripple, badge/layout y manifiesto`. Queda pendiente **badge de hijo no 0×0**
    (el test actual cubre un hijo 0×0).
+
+### Tarea 9 — Blur adaptativo al refresco (2026-11-26, en curso)
+
+**Pedido:** que el Blur siga el refresco del monitor (120 Hz) y se vea fluido al mover/
+redimensionar; solo Win10/11, priorizando calidad. Se agrupa en dos commits: 1–3 (NOTES +
+rename + cadencia) y 4–5 (pipeline reducido + repintado).
+
+**Diagnóstico:** la GPU sí trabaja (D3D11 hardware + GaussianBlur). El coste real por frame es
+`BitBlt` de pantalla → downscale → blur GPU → **upscale a tamaño completo** → `Marshal.Copy` →
+tinte/firma → handoff → `LockBits`+`Marshal.Copy` en UI → `Invalidate(true)+Update()` del form y
+sus 8 hijos. Además `OnMoveBegin`/`OnMoveActivity` fijaban `BackdropIntervalMs = 33` (~30 fps) y
+`ForceImmediateRender(dragging)` ponía `PowerSaving`.
+
+**Cambios (1–3 en este commit; 4–5 en el siguiente):**
+1. `NOTES.md` al día (este commit).
+2. Rename cosmético: `_gdiWrapper` → `_presentationBitmap`, `_gdiBorderBitmap` →
+   `_borderPresentationBitmap` (sin cambio funcional).
+3. Al mover se usa `1000/hz` (8 ms a 120 Hz) y el `RenderLoop` espera el intervalo real en vez
+   de despertar cada 4 ms.
+4. El frame se queda en tamaño reducido (2–4×) y `BackgroundImageLayout = Stretch` lo escala al
+   pintar; se eliminan las pasadas a resolución completa.
+5. Repintado: `Update()` solo durante el arrastre; en reposo se deja coalescer WM_PAINT.
+
+**Validación pendiente (usuario):** `FWF_DUMP_BACKDROP=1` → `backdrop fps` ~90–120 moviendo;
+comparar con Acrylic; `FWF_BLUR_SYNC_PAINT=1` fuerza el paint síncrono si hiciera falta.
 
 ### Tarea 8 - DPI en caliente (fix commiteado y validado)
 
@@ -75,12 +104,13 @@ de hover/animación); era un stutter real. Posteriormente se retiró por complet
 final. `AutoSetBlackBackground` y `BlurAmount` siguen funcionales (el segundo ajusta el blur,
 hoy GPU).
 
-### Tarea 7e — Overlay Skia: prototipo commiteado (opt-in, `f0fd531`)
+### Tarea 7e — Overlay Skia: activo por defecto (`0bbfe79`)
 
-**Estado:** prototipo aprobado por revisor+rompedor y commiteado; `ModernGlowOverlay.Enabled`
-por defecto **false** (la demo lo activa en `Program.cs`). El bloqueo del overlay en el main form
-está resuelto (ver más abajo). Pendiente: validación visual final del usuario, DPI real, coste
-con varios controles y resize ×50.
+**Estado:** prototipo aprobado y commiteado (`f0fd531`); desde `0bbfe79`
+`ModernGlowOverlay.Enabled` es **true** por defecto y se adjunta solo si hay glow (`HasGlow`).
+La demo ya no lo activa a mano en `Program.cs`. El bloqueo del overlay en el main form está
+resuelto (ver más abajo). Pendiente: validación visual final del usuario, DPI real, coste con
+varios controles y resize ×50.
 
 - `ModernGlowOverlay` (fachada pública) + `ModernSkiaGlowOverlay` (ventana hija
   `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`): cubre el cliente del padre y queda
@@ -89,7 +119,7 @@ con varios controles y resize ×50.
 - `ModernControlBase.TryGetRootGlow` entrega el bake del nodo raíz con la misma transformación
   que el canvas (translate/scale/hover/press/disabled). Con overlay activo, el nodo raíz **no**
   dibuja su sombra en el canvas ni infla el HWND por sombra; el overlay la dibuja completa.
-- Se activa antes de crear los forms: `ModernGlowOverlay.Enabled = true;`.
+- Se activa solo; `ModernGlowOverlay.Enabled = false;` queda como opt-out antes de crear los forms.
 - Evidencia del harness: `overlay Skia: adjunto=True, z-order=True, UpdateLayered=True (err=0),
   posición=True {X=105,Y=134}, expansión superior=1px (<=3)`, z-order tras alta OK,
   `overlay adjuntado tarde: sin-overlay-previo=True, adjunto=True, expansión=1px`,
@@ -327,8 +357,9 @@ active al usar `.Glow(...)` sin escribir `ModernGlowOverlay.Enabled = true;`.
 
 **Decisión del usuario:** `BackdropType.Blur` pasa a GPU con el efecto `ID2D1Effect`
 GaussianBlur de Direct2D (ajustable con `BlurAmount`); Acrylic no se toca; CPU (`StackBlurUltra`)
-solo como fallback Win7/8 o si el dispositivo D3D/D2D falla. Modo normal = VSync nativo; 30/60 =
-cadencia de recaptura/blur. Objetivo: menos CPU y menos RAM (downsample 1/2 como ahora).
+solo como fallback si el dispositivo D3D/D2D falla. Modo normal = refresco del monitor
+(`1000/hz`); `BackdropPerformanceMode` usa la cadencia calibrada. Objetivo: menos CPU y menos
+RAM (downsample adaptativo 2–4×).
 
 - **Checkpoint de retorno:** `4c881da` (docs del plan); estado previo del motor en `a56ddf9`.
 - **Diseño final en `Direct2DBlurHelper`:** en el camino del backdrop, tras el downscale GDI,
@@ -704,12 +735,12 @@ material, 0 % CPU, ya validado visualmente por el usuario).
   tendrá que validarlo; si prefiere el blur CPU, `FWF_BLUR_CPU=1` lo fuerza.
 - **Pendiente:** validación visual del usuario y revisión de los agentes.
 
-## Limitaciones conocidas del backdrop CPU (confirmadas por el usuario)
+## Limitaciones conocidas de la captura de pantalla (confirmadas por el usuario)
 
-1. **Ventanas POR ENCIMA del form aparecen en el backdrop.** El backdrop CPU usa BitBlt de la
-   pantalla; WDA excluye solo NUESTRA ventana, así que cualquier ventana que esté encima se
-   captura y se ve como si estuviera detrás. Es una limitación del diseño (captura de pantalla),
-   no un bug puntual. El compositor (Acrylic) sí respeta el z-order.
+1. **Ventanas POR ENCIMA del form aparecen en el backdrop.** El backdrop (GPU o CPU) usa BitBlt
+   de la pantalla; WDA excluye solo NUESTRA ventana, así que cualquier ventana que esté encima
+   se captura y se ve como si estuviera detrás. Es una limitación del diseño (captura de
+   pantalla), no un bug puntual. El compositor (Acrylic) sí respeta el z-order.
 2. **El rosado/púrpura de las corridas del rompedor** era una **sonda del propio harness**
    (RunLiveBlurCheck): un form TopMost de color Magenta que tapa la ventana 1.2 s para
    comprobar que el backdrop se actualiza. Ya se cambió a un color neutro (24,24,32) y quedó

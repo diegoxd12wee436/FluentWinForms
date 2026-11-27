@@ -196,12 +196,16 @@ namespace FluentWinForms.Core
             {
                 ExecuteRender();
 
+                // El worker espera la cadencia real en vez de despertar cada
+                // 4 ms para hacer early-return. HighPerformance = refresco del
+                // monitor; PowerSaving mantiene el suelo de 33 ms; Idle = 1 s.
+                int interval = Math.Max(1, BackdropIntervalMs);
                 int delay = CurrentState switch
                 {
-                    BlurRenderState.HighPerformance => 4,
-                    BlurRenderState.PowerSaving => 33,
+                    BlurRenderState.HighPerformance => interval,
+                    BlurRenderState.PowerSaving => Math.Max(33, interval),
                     BlurRenderState.Idle => 1000,
-                    _ => 16
+                    _ => interval
                 };
 
                 try
@@ -228,7 +232,10 @@ namespace FluentWinForms.Core
         public void ForceImmediateRender(bool isDragging = false)
         {
             if (!_running || _form.IsDisposed || !_form.IsHandleCreated || !_form.Visible) return;
-            CurrentState = isDragging ? BlurRenderState.PowerSaving : BlurRenderState.HighPerformance;
+            // Arrastrar ya no baja a ~30 fps: el frame se pide a la cadencia
+            // del monitor. `isDragging` se conserva por compatibilidad de API.
+            _ = isDragging;
+            CurrentState = BlurRenderState.HighPerformance;
             ExecuteRender();
         }
 
@@ -455,11 +462,18 @@ namespace FluentWinForms.Core
             }
         }
 
+        private int _backdropIntervalMs = 60;
+
         /// <summary>
-        /// Cadencia del backdrop. La calibra el consumidor con el coste real de
-        /// repintar la ventana: repintar de más satura el hilo UI.
+        /// Cadencia del backdrop. En modo normal es `1000/hz` (refresco del
+        /// monitor); el modo rendimiento la calibra con el coste real de
+        /// repintar la ventana. Se lee desde el hilo de render con Volatile.
         /// </summary>
-        public int BackdropIntervalMs { get; set; } = 60;
+        public int BackdropIntervalMs
+        {
+            get => Volatile.Read(ref _backdropIntervalMs);
+            set => Volatile.Write(ref _backdropIntervalMs, Math.Max(1, value));
+        }
 
         /// <summary>Devuelve el buffer entregado al sink. El manager DEBE llamarlo.</summary>
         public void ReleaseBackdropBuffer(byte[]? buffer)

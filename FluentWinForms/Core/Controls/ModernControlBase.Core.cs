@@ -366,7 +366,7 @@ namespace FluentWinForms.Core
         // Buffers de Memoria
         private SKBitmap? _skBitmap;
         private SKCanvas? _skCanvas;
-        private Bitmap? _gdiWrapper;
+        private Bitmap? _presentationBitmap;
 
         protected SKPath? _sharedPath;
         protected SKPaint? _sharedPaint;
@@ -424,7 +424,7 @@ namespace FluentWinForms.Core
 
             _lastRebuildAttempt = DateTime.Now;
 
-            SafeDispose(ref _gdiWrapper);
+            SafeDispose(ref _presentationBitmap);
             SafeDispose(ref _skCanvas);
             SafeDispose(ref _skBitmap);
 
@@ -443,7 +443,7 @@ namespace FluentWinForms.Core
                 _skCanvas = new SKCanvas(_skBitmap);
 
                 // 🔥 MAGIA DE ARQUITECTO: Mapeo de memoria directo (Zero-Copy)
-                _gdiWrapper = new Bitmap(Width, Height, _skBitmap.RowBytes, PixelFormat.Format32bppPArgb, _skBitmap.GetPixels());
+                _presentationBitmap = new Bitmap(Width, Height, _skBitmap.RowBytes, PixelFormat.Format32bppPArgb, _skBitmap.GetPixels());
 
                 _isRenderable = true;
             }
@@ -451,7 +451,7 @@ namespace FluentWinForms.Core
             {
                 Trace.TraceError($"[ModernForms Core] Falla de buffers (OOM): {ex}");
                 _isRenderable = false;
-                SafeDispose(ref _gdiWrapper);
+                SafeDispose(ref _presentationBitmap);
                 SafeDispose(ref _skCanvas);
                 SafeDispose(ref _skBitmap);
             }
@@ -485,7 +485,7 @@ namespace FluentWinForms.Core
                 SafeDispose(ref _sharedFont);
                 SafeDispose(ref _sharedPath);
                 SafeDispose(ref _cachedBaseGradientShader);
-                SafeDispose(ref _gdiWrapper);
+                SafeDispose(ref _presentationBitmap);
                 SafeDispose(ref _skCanvas);
                 SafeDispose(ref _skBitmap);
                 SafeDispose(ref _cachedClipPath);

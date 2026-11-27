@@ -9,9 +9,9 @@
 | Commit verificado | `5dc14cb` (docs) — código en `feature/estabilizacion` |
 | Rama | `main` (referencia) · trabajo en `feature/estabilizacion` |
 | Estado del build | **Compila: 0 errores, 0 warnings** |
-| Estado de los bugs A/B/C | A: **VERIFIED** por el usuario. B: corregido. C: límite de arquitectura aceptado (CPU 15–17 fps; Acrylic sigue disponible). |
+| Estado de los bugs A/B/C | A: **VERIFIED** por el usuario. B: corregido. C: **superado**: blur GPU (D3D11 + Direct2D), adaptándose al refresco (ver `NOTES.md` → Tarea 9). |
 
-> **Estado actual:** ver `NOTES.md` → "ESTADO ACTUAL (2026-11-19)". 2/4/5 y la ronda Skia
+> **Estado actual:** ver `NOTES.md` → "ESTADO ACTUAL (2026-11-26)". 2/4/5 y la ronda Skia
 > rápida (translate/escala/badge/ripple/hit-test) aprobadas y commiteadas; harness/slnx
 > commiteado. Glow CSS en capa GDI+ revertido; decisión **Skia-only**; overlay Skia pendiente.
 
@@ -225,7 +225,7 @@ Esto descarta que el blur "no se dibuje": el backdrop sí se está dibujando en 
 | 2 | `ModernFormManager.cs:523-530` — con `Acrylic` en Win11+ y `AutoSetBlackBackground` también fuerza negro | Mismo resultado por otra rama. |
 | 3 | `ModernControlBase.Rendering.cs:37-44` — cada control hace `InvokePaintBackground(Parent, ...)` con `TranslateTransform(-Left, -Top)` | Cada control pinta el fondo del padre (negro) **dentro de su propio buffer**. |
 | 4 | `ModernControlBase.Rendering.cs:70` — `_skCanvas.Clear(SKColors.Transparent)` | El canvas Skia arranca transparente. |
-| 5 | `ModernControlBase.Rendering.cs:141-149` — `CompositingMode.SourceOver` + `DrawImageUnscaled(_gdiWrapper, 0, 0)` | Todo lo que Skia no cubrió queda transparente y se ve el negro pintado en el paso 3. |
+| 5 | `ModernControlBase.Rendering.cs:141-149` — `CompositingMode.SourceOver` + `DrawImageUnscaled(_presentationBitmap, 0, 0)` | Todo lo que Skia no cubrió queda transparente y se ve el negro pintado en el paso 3. |
 | 6 | `ModernControlBase.Rendering.cs:949` — `if (m.Msg == 0x0014) return;` (`WM_ERASEBKGND`) | WinForms no borra su propio fondo, pero el blur escribe el mismo HWND. |
 | 7 | `Direct2DBlurHelper.cs:111` — `SetWindowDisplayAffinity(_form.Handle, WDA_EXCLUDEFROMCAPTURE)` + `BitBlt` de pantalla (`:271`) y render sobre el HWND del form | Un segundo escritor del mismo surface, fuera del ciclo de pintura de WinForms. |
 

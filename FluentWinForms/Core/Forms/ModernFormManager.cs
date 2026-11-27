@@ -449,7 +449,9 @@ namespace FluentWinForms.Core
 
             _moveThrottleActive = true;
             _moveThrottleWatchdog = false;
-            _d2dBlurHelper.BackdropIntervalMs = 33;
+            // Sin throttle al mover: la cadencia vuelve a ser la del monitor
+            // (8 ms a 120 Hz). El límite real lo pone el repintado del form.
+            ApplyBackdropRefreshMode();
             _moveThrottleTimer?.Stop();
         }
 
@@ -491,7 +493,7 @@ namespace FluentWinForms.Core
             {
                 _moveThrottleActive = true;
                 _moveThrottleWatchdog = true;
-                _d2dBlurHelper.BackdropIntervalMs = 33;
+                ApplyBackdropRefreshMode();
             }
 
             // Re-armar el watchdog en CADA mensaje del bucle (solo en modo
@@ -601,7 +603,7 @@ namespace FluentWinForms.Core
         }
 
         private SKBitmap? _skBorderBitmap;
-        private Bitmap? _gdiBorderBitmap;
+        private Bitmap? _borderPresentationBitmap;
         private SKPaint? _skSharedPaint;
 
         private int _lastWidth, _lastHeight, _lastRadius;
@@ -631,12 +633,12 @@ namespace FluentWinForms.Core
 
             int scaledRadius = (int)Math.Round((double)(_borderRadius * scale));
             bool rebuilt = false;
-            if (_skBorderBitmap == null || _gdiBorderBitmap == null || _lastWidth != w || _lastHeight != h ||
+            if (_skBorderBitmap == null || _borderPresentationBitmap == null || _lastWidth != w || _lastHeight != h ||
                 _lastRadius != _borderRadius || _lastColor != actualColor || Math.Abs(_lastThickness - actualThickness) > 0.01f ||
                 Math.Abs(_lastScale - scale) > 0.001f)
             {
                 rebuilt = true;
-                SafeDispose(ref _gdiBorderBitmap);
+                SafeDispose(ref _borderPresentationBitmap);
                 SafeDispose(ref _skBorderBitmap);
 
                 _skBorderBitmap = new SKBitmap(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
@@ -701,7 +703,7 @@ namespace FluentWinForms.Core
 
                 if (DesignMode || _overlayWindow == null || _overlayWindow.IsDisposed)
                 {
-                    _gdiBorderBitmap = new Bitmap(w, h, _skBorderBitmap.RowBytes, System.Drawing.Imaging.PixelFormat.Format32bppPArgb, _skBorderBitmap.GetPixels());
+                    _borderPresentationBitmap = new Bitmap(w, h, _skBorderBitmap.RowBytes, System.Drawing.Imaging.PixelFormat.Format32bppPArgb, _skBorderBitmap.GetPixels());
                 }
 
                 _lastWidth = w;
@@ -721,13 +723,13 @@ namespace FluentWinForms.Core
                     _overlayBitmapPushed = true;
                 }
             }
-            else if (_gdiBorderBitmap != null)
+            else if (_borderPresentationBitmap != null)
             {
                 var oldComposite = g.CompositingMode;                g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
                 g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
                 g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                g.DrawImageUnscaled(_gdiBorderBitmap, 0, 0);
+                g.DrawImageUnscaled(_borderPresentationBitmap, 0, 0);
                 g.CompositingMode = oldComposite;
             }
         }
@@ -813,9 +815,9 @@ namespace FluentWinForms.Core
                     else
                         _d2dBlurHelper.CurrentState = _targetForm.Focused ? BlurRenderState.HighPerformance : BlurRenderState.PowerSaving;
 
-                    // Con el bucle modal de arrastre activo, el loop a 33 ms ya
-                    // refresca; forzar aquí saltaría la cadencia y saturaría la
-                    // UI durante el resize interactivo (en cualquier modo).
+                    // Con el bucle modal de arrastre activo, el loop ya sigue el
+                    // refresco del monitor; forzar aquí saltaría la cadencia y
+                    // saturaría la UI durante el resize interactivo.
                     if (!_inMoveLoop)
                         _d2dBlurHelper.RequestRender();
                 }
@@ -1546,7 +1548,7 @@ namespace FluentWinForms.Core
                 }
 
                 SafeDispose(ref _skSharedPaint);
-                SafeDispose(ref _gdiBorderBitmap);
+                SafeDispose(ref _borderPresentationBitmap);
                 SafeDispose(ref _skBorderBitmap);
 
                 lock (_backdropLock)
