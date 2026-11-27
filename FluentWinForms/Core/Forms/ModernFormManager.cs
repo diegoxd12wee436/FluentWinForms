@@ -131,11 +131,28 @@ namespace FluentWinForms.Core
         // Backdrop CPU expuesto como BackgroundImage del form para que los
         // controles hijos pinten blur en sus zonas transparentes (Bug A).
         private Bitmap? _blurBackdropBitmap;
-        // El paint síncrono (Update) evita que el backdrop se atrase durante el
-        // arrastre, pero bloquea el hilo UI. En reposo se deja coalescer
-        // WM_PAINT. FWF_BLUR_SYNC_PAINT=1 fuerza el comportamiento viejo.
-        private static readonly bool _forceSyncBlurPaint =
-            Environment.GetEnvironmentVariable("FWF_BLUR_SYNC_PAINT") == "1";
+        // Coalescer de frames: el worker puede producir a 120 Hz, pero la UI
+        // solo aplica el más reciente. Sin esto, un BeginInvoke por frame
+        // inunda el message loop y WM_PAINT (prioridad baja) muere de hambre.
+        // Píxeles y tamaño van juntos: si se publicaran como campos separados,
+        // un resize entre el intercambio y la lectura podía aplicar un frame
+        // con dimensiones de otro.
+        private sealed class BlurFrame
+        {
+            public BlurFrame(byte[] pixels, int width, int height)
+            {
+                Pixels = pixels;
+                Width = width;
+                Height = height;
+            }
+
+            public byte[] Pixels { get; }
+            public int Width { get; }
+            public int Height { get; }
+        }
+
+        private BlurFrame? _pendingBlurFrame;
+        private int _blurApplyScheduled;
         private bool _backdropLogged;
         private bool _compositionDumped;
         private bool _backdropCalibrated;
@@ -1204,13 +1221,54 @@ namespace FluentWinForms.Core
                 return;
             }
 
-            try
+            // Coalescer: si la UI todavía no aplicó el frame anterior, se
+            // descarta y se queda el más reciente. Sin esto, a 120 Hz se
+            // inunda el message loop con BeginInvoke y WM_PAINT (prioridad
+            // baja) no se procesa: el backdrop se congela hasta mover la
+            // ventana, que es cuando el arrastre fuerza Update().
+            var frame = new BlurFrame(pixels, w, h);
+            BlurFrame? previous = Interlocked.Exchange(ref _pendingBlurFrame, frame);
+            if (previous != null)
+                _d2dBlurHelper?.ReleaseBackdropBuffer(previous.Pixels);
+
+            if (Interlocked.Exchange(ref _blurApplyScheduled, 1) == 0)
             {
-                form.BeginInvoke(new Action(() => ApplyBlurBackdrop(pixels, w, h)));
+                try
+                {
+                    form.BeginInvoke(new Action(ApplyPendingBlurBackdrop));
+                }
+                catch
+                {
+                    Volatile.Write(ref _blurApplyScheduled, 0);
+                    BlurFrame? dropped = Interlocked.Exchange(ref _pendingBlurFrame, null);
+                    if (dropped != null)
+                        _d2dBlurHelper?.ReleaseBackdropBuffer(dropped.Pixels);
+                }
             }
-            catch
+        }
+
+        private void ApplyPendingBlurBackdrop()
+        {
+            BlurFrame? frame = Interlocked.Exchange(ref _pendingBlurFrame, null);
+            if (frame != null)
+                ApplyBlurBackdrop(frame.Pixels, frame.Width, frame.Height);
+            Volatile.Write(ref _blurApplyScheduled, 0);
+
+            // Si llegó un frame mientras se aplicaba, programar el siguiente.
+            if (Volatile.Read(ref _pendingBlurFrame) != null &&
+                Interlocked.Exchange(ref _blurApplyScheduled, 1) == 0)
             {
-                _d2dBlurHelper?.ReleaseBackdropBuffer(pixels);
+                try
+                {
+                    _targetForm?.BeginInvoke(new Action(ApplyPendingBlurBackdrop));
+                }
+                catch
+                {
+                    Volatile.Write(ref _blurApplyScheduled, 0);
+                    BlurFrame? dropped = Interlocked.Exchange(ref _pendingBlurFrame, null);
+                    if (dropped != null)
+                        _d2dBlurHelper?.ReleaseBackdropBuffer(dropped.Pixels);
+                }
             }
         }
 
@@ -1283,11 +1341,12 @@ namespace FluentWinForms.Core
                 // Stretch` lo escala al pintar: no hay upscale a resolución
                 // completa en el worker.
                 form.Invalidate(true);
-                // Durante el arrastre forzamos el paint para que el backdrop no
-                // se atrase; en reposo dejamos que WM_PAINT coalesca. El límite
-                // real de frames en vuelo lo pone el doble buffer (_bdInFlight).
-                if (_inMoveLoop || _forceSyncBlurPaint)
-                    form.Update();
+                // Paint síncrono obligatorio: con el coalescer ya se aplica un
+                // solo frame por vuelta del message loop, y Update() garantiza
+                // que el fondo se pinte aunque el worker siga encolando
+                // callbacks a 120 Hz (WM_PAINT tiene prioridad baja y se moría
+                // de hambre: el backdrop quedaba congelado hasta mover).
+                form.Update();
 
                 // Primera vez: ajustar la cadencia de producción al coste real
                 // de repintado de esta máquina (evita saturar el hilo UI).
@@ -1329,6 +1388,13 @@ namespace FluentWinForms.Core
 
         private void ClearBlurBackdrop()
         {
+            // Un frame pendiente ya no se va a aplicar: devolver el slot al
+            // worker y permitir que un futuro Blur vuelva a programar el apply.
+            Volatile.Write(ref _blurApplyScheduled, 0);
+            BlurFrame? pending = Interlocked.Exchange(ref _pendingBlurFrame, null);
+            if (pending != null)
+                _d2dBlurHelper?.ReleaseBackdropBuffer(pending.Pixels);
+
             Form? form = _targetForm;
             try
             {
@@ -1559,6 +1625,13 @@ namespace FluentWinForms.Core
                 {
                     SafeDispose(ref _desktopAcrylicCache);
                 }
+
+                // Un frame pendiente pertenece a un slot del worker: devolverlo
+                // antes de destruir el helper para no filtrar el buffer.
+                Volatile.Write(ref _blurApplyScheduled, 0);
+                BlurFrame? pendingFrame = Interlocked.Exchange(ref _pendingBlurFrame, null);
+                if (pendingFrame != null)
+                    _d2dBlurHelper?.ReleaseBackdropBuffer(pendingFrame.Pixels);
 
                 // 🗑️ APAGANDO Y DESCONECTANDO EL MOTOR GPU
                 _d2dBlurHelper?.Dispose();

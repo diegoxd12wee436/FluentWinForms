@@ -76,10 +76,20 @@ sus 8 hijos. Además `OnMoveBegin`/`OnMoveActivity` fijaban `BackdropIntervalMs 
    de despertar cada 4 ms.
 4. El frame se queda en tamaño reducido (2–4×) y `BackgroundImageLayout = Stretch` lo escala al
    pintar; se eliminan las pasadas a resolución completa.
-5. Repintado: `Update()` solo durante el arrastre; en reposo se deja coalescer WM_PAINT.
+5. Repintado: coalescer de frames (la UI aplica solo el más reciente) + `Update()` síncrono
+   tras `Invalidate(true)`, para que `WM_PAINT` no muera de hambre a 120 Hz.
+
+**Regresión detectada por el usuario (2026-11-26):** con el `Update()` condicionado al arrastre,
+el backdrop estático se quedaba congelado con la última captura; solo se refrescaba al mover la
+ventana. Causa: el worker a 120 Hz encolaba un `BeginInvoke` por frame y esa cola tiene más
+prioridad que `WM_PAINT` (prioridad baja), así que el paint del fondo no se procesaba. **Fix:**
+`OnBlurBackdrop` publica el frame en `_pendingBlurFrame` (descarta y libera el anterior) y
+programa como máximo un `ApplyPendingBlurBackdrop`; el apply hace `Update()` síncrono. Al salir
+de Blur o en `Dispose` se libera el frame pendiente para no filtrar el slot del worker.
 
 **Validación pendiente (usuario):** `FWF_DUMP_BACKDROP=1` → `backdrop fps` ~90–120 moviendo;
-comparar con Acrylic; `FWF_BLUR_SYNC_PAINT=1` fuerza el paint síncrono si hiciera falta.
+comparar con Acrylic; con una ventana detrás, minimizarla/cerrarla y confirmar que el backdrop
+estático se actualiza sin mover el form.
 
 ### Tarea 8 - DPI en caliente (fix commiteado y validado)
 
