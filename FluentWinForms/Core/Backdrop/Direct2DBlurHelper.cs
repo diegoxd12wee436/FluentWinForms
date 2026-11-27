@@ -598,7 +598,7 @@ namespace FluentWinForms.Core
             int sw = Math.Max(1, w / d);
             int sh = Math.Max(1, h / d);
 
-            EnsureBackdropResources(sw, sh, w, h);
+            EnsureBackdropResources(sw, sh);
             if (_bdBits == IntPtr.Zero || _bdWork == null || _dibBits == IntPtr.Zero) return;
 
             // Downscale (o copia 1:1) con GDI: HALFTONE promedia el bloque.
@@ -611,8 +611,8 @@ namespace FluentWinForms.Core
             if (blur)
             {
                 // Blur en GPU (D2D GaussianBlur, sigma en píxeles de trabajo).
-                // El fallback CPU (dos pasadas de caja ≈ gaussiana) cubre
-                // Win7 sin D2D 1.1 o un dispositivo D3D caído. Nota: dos
+                // El fallback CPU (dos pasadas de caja ≈ gaussiana) cubre un
+                // dispositivo D3D/D2D caído. Nota: dos
                 // pasadas de caja de radio r equivalen a σ ≈ 0.82·r, así que
                 // el fallback difumina ~20% menos que la GPU con el mismo
                 // BlurAmount (documentado; no se recalibra para conservar la
@@ -627,22 +627,14 @@ namespace FluentWinForms.Core
                 _bdLastRadius = r;
             }
 
-            int bytes = w * h * 4;
-            if (blur)
-            {
-                // Volver al tamaño real: con blur ancho el remuestreo no se nota.
-                Marshal.Copy(_bdWork, 0, _bdBits, smallBytes);
-                SetStretchBltMode(_dibDc, HALFTONE);
-                if (!StretchBlt(_dibDc, 0, 0, w, h, _bdDc, 0, 0, sw, sh, SRCCOPY)) return;
-                Marshal.Copy(_dibBits, _bdWork, 0, bytes);
-            }
-            else
-            {
-                bytes = smallBytes;
-            }
+            // El frame se queda en tamaño reducido (d=1 si no hay blur): el
+            // upscale final lo hace BackgroundImageLayout = Stretch al pintar.
+            // Así se evitan las pasadas a resolución completa (StretchBlt,
+            // Marshal.Copy, tinte y firma).
+            int bytes = smallBytes;
 
             // Tinte de vidrio (blanco 40), igual que el ModernGlassPanel.
-            ApplyGlassTint(_bdWork, w * h);
+            ApplyGlassTint(_bdWork, sw * sh);
 
             // Si el backdrop no cambió (ventana quieta, escritorio quieto) no hay
             // nada que repintar; pero la captura SÍ se procesó, así que se
@@ -664,7 +656,7 @@ namespace FluentWinForms.Core
 
             // Diagnóstico (solo con FWF_DUMP_BACKDROP=1): volcar el primer backdrop a PNG.
             if (Environment.GetEnvironmentVariable("FWF_DUMP_BACKDROP") == "1")
-                DumpBackdropOnce(w, h, bytes);
+                DumpBackdropOnce(sw, sh, bytes);
 
             try
             {
@@ -677,7 +669,7 @@ namespace FluentWinForms.Core
                 Buffer.BlockCopy(_bdWork, 0, handoff, 0, bytes);
 
                 Interlocked.Exchange(ref _bdLastEnqueueTicks, Stopwatch.GetTimestamp());
-                sink(handoff, w, h);
+                sink(handoff, sw, sh);
                 // Solo se "compromete" la captura cuando el frame se entregó.
                 _bdLastCaptureSignature = captureSignature;
             }
@@ -949,7 +941,7 @@ namespace FluentWinForms.Core
             }
         }
 
-        private void EnsureBackdropResources(int sw, int sh, int fullW, int fullH)
+        private void EnsureBackdropResources(int sw, int sh)
         {
             if (_bdW != sw || _bdH != sh || _bdBits == IntPtr.Zero)
             {
@@ -972,9 +964,9 @@ namespace FluentWinForms.Core
                 ReleaseDC(IntPtr.Zero, screenDc);
             }
 
-            // El buffer debe caber también el frame final a tamaño real (el
-            // camino de blur fuerte trabaja a 1/2 y luego sube).
-            int need = Math.Max(sw * sh, fullW * fullH) * 4;
+            // El frame se queda en tamaño reducido: el upscale lo hace
+            // BackgroundImageLayout = Stretch al pintar.
+            int need = sw * sh * 4;
             if (_bdWork == null || _bdWork.Length < need)
                 _bdWork = new byte[need];
             else if (_bdWork.Length > (long)need * 4)

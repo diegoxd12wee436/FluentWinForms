@@ -131,6 +131,11 @@ namespace FluentWinForms.Core
         // Backdrop CPU expuesto como BackgroundImage del form para que los
         // controles hijos pinten blur en sus zonas transparentes (Bug A).
         private Bitmap? _blurBackdropBitmap;
+        // El paint síncrono (Update) evita que el backdrop se atrase durante el
+        // arrastre, pero bloquea el hilo UI. En reposo se deja coalescer
+        // WM_PAINT. FWF_BLUR_SYNC_PAINT=1 fuerza el comportamiento viejo.
+        private static readonly bool _forceSyncBlurPaint =
+            Environment.GetEnvironmentVariable("FWF_BLUR_SYNC_PAINT") == "1";
         private bool _backdropLogged;
         private bool _compositionDumped;
         private bool _backdropCalibrated;
@@ -1251,8 +1256,7 @@ namespace FluentWinForms.Core
 
                 if (!ReferenceEquals(form.BackgroundImage, _blurBackdropBitmap))
                 {
-                    // Stretch es seguro también en forms con borde: la imagen
-                    // mide el rect de ventana, no el área cliente.
+                    // El frame llega reducido (2–4×) y se escala al pintar.
                     form.BackgroundImageLayout = ImageLayout.Stretch;
                     form.BackgroundImage = _blurBackdropBitmap;
 
@@ -1271,19 +1275,19 @@ namespace FluentWinForms.Core
 
                 // El backdrop es ahora la ÚNICA superficie de vidrio de la
                 // ventana, así que form y hijos deben repintar con el mismo
-                // bitmap. `Invalidate(true)` propaga a los hijos: su
-                // InvokePaintBackground(Parent) vuelve a leer el
-                // BackgroundImage y el halo queda idéntico al resto del fondo.
-                // El backdrop es ahora la ÚNICA superficie de vidrio de la
-                // ventana, así que form y hijos deben repintar con el mismo
                 // bitmap. `Invalidate(true)` propaga a TODOS los hijos (incluidos
                 // los nativos transparentes y los ModernControlBase que no son
                 // FluentElement): su InvokePaintBackground(Parent) vuelve a leer
                 // el BackgroundImage y el halo queda idéntico al resto del fondo.
-                // `Update()` pinta el HWND del form de forma síncrona; el límite
-                // real de frames en vuelo lo pone el doble buffer (_bdInFlight).
+                // El bitmap llega reducido (2–4×) y `BackgroundImageLayout =
+                // Stretch` lo escala al pintar: no hay upscale a resolución
+                // completa en el worker.
                 form.Invalidate(true);
-                form.Update();
+                // Durante el arrastre forzamos el paint para que el backdrop no
+                // se atrase; en reposo dejamos que WM_PAINT coalesca. El límite
+                // real de frames en vuelo lo pone el doble buffer (_bdInFlight).
+                if (_inMoveLoop || _forceSyncBlurPaint)
+                    form.Update();
 
                 // Primera vez: ajustar la cadencia de producción al coste real
                 // de repintado de esta máquina (evita saturar el hilo UI).

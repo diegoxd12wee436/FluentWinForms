@@ -56,7 +56,7 @@
    `TEST: alpha del ripple, badge/layout y manifiesto`. Queda pendiente **badge de hijo no 0×0**
    (el test actual cubre un hijo 0×0).
 
-### Tarea 9 — Blur adaptativo al refresco (2026-11-26, en curso)
+### Tarea 9 — Blur adaptativo al refresco (2026-11-26, implementado)
 
 **Pedido:** que el Blur siga el refresco del monitor (120 Hz) y se vea fluido al mover/
 redimensionar; solo Win10/11, priorizando calidad. Se agrupa en dos commits: 1–3 (NOTES +
@@ -68,7 +68,7 @@ tinte/firma → handoff → `LockBits`+`Marshal.Copy` en UI → `Invalidate(true
 sus 8 hijos. Además `OnMoveBegin`/`OnMoveActivity` fijaban `BackdropIntervalMs = 33` (~30 fps) y
 `ForceImmediateRender(dragging)` ponía `PowerSaving`.
 
-**Cambios (1–3 en este commit; 4–5 en el siguiente):**
+**Cambios (1–3 en `d9e71ca`; 4–5 en el commit de pipeline reducido):**
 1. `NOTES.md` al día (este commit).
 2. Rename cosmético: `_gdiWrapper` → `_presentationBitmap`, `_gdiBorderBitmap` →
    `_borderPresentationBitmap` (sin cambio funcional).
@@ -365,8 +365,8 @@ RAM (downsample adaptativo 2–4×).
 - **Diseño final en `Direct2DBlurHelper`:** en el camino del backdrop, tras el downscale GDI,
   `TryGpuBlur` sube el DIB pequeño a una `ID2D1Bitmap` (AlphaMode.Ignore: la captura trae alpha=0
   y el tinte la fija a 255), aplica `GaussianBlur` (sigma = `BlurAmount*dpi/d` en DIPs) y lee el
-  resultado de vuelta a `_bdWork`; el upscale/tinte/firma/sink quedan intactos. `StackBlurUltra`
-  queda solo como fallback.
+  resultado de vuelta a `_bdWork`; tinte/firma/sink trabajan en tamaño reducido y el upscale lo
+  hace `BackgroundImageLayout = Stretch` al pintar. `StackBlurUltra` queda solo como fallback.
 - **Contexto offscreen independiente:** DC libre creado desde un dispositivo D3D11 hardware
   (`D3D11CreateDevice` + `ID2D1Factory1.CreateDevice` + `CreateDeviceContext(None)`); NO se toca
   el hwnd target del camino directo. Los `ID3D11Device/IDXGIDevice/ID2D1Device` se sueltan tras
