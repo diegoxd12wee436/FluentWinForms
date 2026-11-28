@@ -454,10 +454,11 @@ namespace FluentWinForms.Core
         private bool _moveThrottleWatchdog;
         private bool _inMoveLoop;
 
-        // Híbrido Win11: durante el arrastre el material nativo (Acrylic DWM)
-        // cubre la ventana; al soltar se vuelve al blur GPU propio en cuanto
-        // llega el primer frame. DWM compone en sincronía perfecta, sin el
-        // delay de captura → blur → paint que se nota al mover.
+        // Híbrido Win11: durante el arrastre el blur nativo de DWM (sin
+        // Acrylic: gaussiano puro, sin tinte ni grano) cubre la ventana; al
+        // soltar se vuelve al blur GPU propio en cuanto llega el primer frame.
+        // DWM compone en sincronía perfecta, sin el delay de captura → blur →
+        // paint que se nota al mover.
         private enum HybridBackdropState
         {
             Off,
@@ -474,12 +475,8 @@ namespace FluentWinForms.Core
 
         /// <summary>
         /// Arrastre/redimensionado iniciado (WM_ENTERSIZEMOVE): marca el bucle
-        /// modal y, en modo normal con Blur, baja la cadencia del backdrop a
-        /// ~30 fps. Con el blur GPU la cadencia normal (8 ms a 120 Hz) SÍ se
-        /// alcanza, y cada frame repinta el form entero en el hilo UI: durante
-        /// el arrastre eso satura la UI (movimiento entrecortado) y el halo
-        /// semitransparente parece desfasar sobre el fondo que cambia a cada
-        /// frame.
+        /// modal y, en Win11 con Blur, cambia al blur nativo de DWM para que el
+        /// movimiento no dependa del pipeline de captura → blur → paint.
         /// </summary>
         private void OnMoveBegin()
         {
@@ -631,7 +628,7 @@ namespace FluentWinForms.Core
             WindowsVersionHelper.IsWindows11OrGreater();
 
         /// <summary>
-        /// Activa el Acrylic nativo de Win11 mientras el usuario mueve o
+        /// Activa el blur nativo de Win11 mientras el usuario mueve o
         /// redimensiona. Se retira el BackgroundImage custom y se suspende la
         /// captura: DWM compone el blur del escritorio real a la cadencia del
         /// monitor, sin el lag del pipeline de captura.
@@ -655,12 +652,12 @@ namespace FluentWinForms.Core
 
             // El material nativo se activa ANTES de quitar la imagen: el
             // BackgroundImage sigue cubriendo la ventana y no hay flash.
-            if (!EnableNativeAcrylic())
+            if (!EnableNativeBlur())
             {
                 // Sin material nativo no hay híbrido: seguir con el blur
                 // custom (mejor eso que dejar la ventana en negro).
                 _hybridState = HybridBackdropState.Off;
-                DisableNativeAcrylic();
+                DisableNativeBlur();
                 return;
             }
 
@@ -675,7 +672,7 @@ namespace FluentWinForms.Core
             _targetForm.Invalidate(true);
             _targetForm.Update();
 
-            LogHybrid("Acrylic nativo ON (arrastre)");
+            LogHybrid("blur nativo ON (arrastre)");
         }
 
         /// <summary>
@@ -706,7 +703,7 @@ namespace FluentWinForms.Core
             Form? form = _targetForm;
             if (form == null || form.IsDisposed) return;
 
-            DisableNativeAcrylic();
+            DisableNativeBlur();
 
             // Re-optimizar los controles para el camino custom (evita los
             // repintados duplicados del form bajo cada FluentElement).
@@ -1043,26 +1040,33 @@ namespace FluentWinForms.Core
             }
         }
 
-        private void EnableAcrylic() => SetAccentState(NativeMethods.ACCENT_ENABLE_ACRYLICBLURBEHIND);
+        // Acrylic del BackdropType.Acrylic: blanco 40, igual que el tinte del
+        // blur custom. El híbrido de Blur usa SetAccentState(..., 0) para que
+        // el blur nativo salga sin tinte.
+        private void EnableAcrylic() => SetAccentState(NativeMethods.ACCENT_ENABLE_ACRYLICBLURBEHIND, 0x40FFFFFF);
 
         /// <summary>
-        /// Material nativo del compositor para el híbrido: Acrylic de Win11
-        /// (mismo tinte blanco 40 que el blur custom) + marco extendido para
-        /// que el vidrio cubra todo el cliente. DWM lo compone a la cadencia
-        /// del monitor: cero lag de captura mientras se mueve.
+        /// Material nativo del compositor para el híbrido: blur puro de DWM
+        /// (ACCENT_ENABLE_BLURBEHIND, sin Acrylic: sin tinte ni grano) + marco
+        /// extendido para que el vidrio cubra todo el cliente. DWM lo compone
+        /// a la cadencia del monitor: cero lag de captura mientras se mueve.
         /// </summary>
-        private bool EnableNativeAcrylic()
+        private bool EnableNativeBlur()
         {
             if (_targetForm == null || DesignMode) return false;
             try
             {
+                // Sin material de sistema: el blur lo aporta el accent policy.
+                int backdropValue = 1; // DWMSBT_NONE
+                NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_SYSTEMBACKDROP_TYPE, ref backdropValue, Marshal.SizeOf(typeof(int)));
+
                 var margins = new NativeMethods.MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
                 NativeMethods.DwmExtendFrameIntoClientArea(_targetForm.Handle, ref margins);
 
-                SetAccentState(NativeMethods.ACCENT_ENABLE_ACRYLICBLURBEHIND);
+                // Blur clásico: gaussiano puro, sin el tinte/grano del Acrylic.
+                // GradientColor en 0 para no teñir el resultado.
+                SetAccentState(NativeMethods.ACCENT_ENABLE_BLURBEHIND, 0);
 
-                int backdropValue = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
-                NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_SYSTEMBACKDROP_TYPE, ref backdropValue, Marshal.SizeOf(typeof(int)));
                 int cornerPref = (_borderRadius > 0 || UseModernRoundedCorners) ? NativeMethods.DWMWCP_ROUND : NativeMethods.DWMWCP_DONOTROUND;
                 NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, Marshal.SizeOf(typeof(int)));
                 _targetForm.Region = null;
@@ -1070,18 +1074,18 @@ namespace FluentWinForms.Core
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"EnableNativeAcrylic: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"EnableNativeBlur: {ex.Message}");
                 return false;
             }
         }
 
         /// <summary>Retira el material nativo y vuelve al camino custom.</summary>
-        private void DisableNativeAcrylic()
+        private void DisableNativeBlur()
         {
             if (_targetForm == null || DesignMode || !_targetForm.IsHandleCreated) return;
             try
             {
-                SetAccentState(NativeMethods.ACCENT_DISABLED);
+                SetAccentState(NativeMethods.ACCENT_DISABLED, 0);
 
                 var margins = default(NativeMethods.MARGINS);
                 NativeMethods.DwmExtendFrameIntoClientArea(_targetForm.Handle, ref margins);
@@ -1091,13 +1095,12 @@ namespace FluentWinForms.Core
                 int cornerPref = (_borderRadius > 0 || UseModernRoundedCorners) ? NativeMethods.DWMWCP_ROUND : NativeMethods.DWMWCP_DONOTROUND;
                 NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, Marshal.SizeOf(typeof(int)));
             }
-            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"DisableNativeAcrylic: {ex.Message}"); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"DisableNativeBlur: {ex.Message}"); }
         }
 
-        private void SetAccentState(int state)
+        private void SetAccentState(int state, int gradientColor = 0x40FFFFFF)
         {
             if (_targetForm == null || DesignMode) return;
-            int gradientColor = (0x40 << 24) | (255 << 16) | (255 << 8) | 255;
             var accent = new NativeMethods.AccentPolicy
             {
                 AccentState = state,
@@ -1619,7 +1622,7 @@ namespace FluentWinForms.Core
             if (_hybridState != HybridBackdropState.Off)
             {
                 _hybridState = HybridBackdropState.Off;
-                DisableNativeAcrylic();
+                DisableNativeBlur();
             }
 
             _d2dBlurHelper?.SetSuspended(false);
@@ -1860,11 +1863,11 @@ namespace FluentWinForms.Core
                 DropPendingBlurFrame();
 
                 // Si el manager muere con el híbrido activo, no dejar el
-                // Acrylic nativo pegado en un form que sigue vivo.
+                // material nativo pegado en un form que sigue vivo.
                 if (_hybridState != HybridBackdropState.Off)
                 {
                     _hybridState = HybridBackdropState.Off;
-                    DisableNativeAcrylic();
+                    DisableNativeBlur();
                 }
 
                 // 🗑️ APAGANDO Y DESCONECTANDO EL MOTOR GPU

@@ -232,7 +232,7 @@ namespace FluentWinForms.Core
 
         /// <summary>
         /// Suspende/reanuda la producción de frames sin matar el hilo. El
-        /// híbrido de Win11 lo usa mientras el material nativo (Acrylic DWM)
+        /// híbrido de Win11 lo usa mientras el material nativo (blur DWM)
         /// cubre la ventana: no tiene sentido capturar ni difuminar por
         /// detrás. Al reanudar se invalidan las firmas para forzar un frame
         /// fresco aunque el escritorio no haya cambiado.

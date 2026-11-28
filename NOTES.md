@@ -89,25 +89,30 @@ descarta y libera el anterior) y programa como máximo un `ApplyPendingBlurBackd
 hace `Update()` síncrono. Al salir de Blur o en `Dispose` se libera el frame pendiente para no
 filtrar el slot del worker.
 
-**Híbrido Win11 (2026-11-28, este commit):** aun a 120 fps el movimiento se siente con delay
+**Híbrido Win11 v2 (2026-11-28, este commit):** aun a 120 fps el movimiento se siente con delay
 porque el frame custom siempre llega 2–3 frames tarde (`captura → blur → handoff → paint`)
 mientras el borde y los controles se mueven al instante. **Solución:** durante el bucle modal de
-arrastre (`WM_ENTERSIZEMOVE`/`WM_SIZING`/`WM_MOVING`) se activa el **Acrylic nativo de Win11**
-(`DwmExtendFrameIntoClientArea(-1)` + `ACCENT_ENABLE_ACRYLICBLURBEHIND` +
-`DWMWA_SYSTEMBACKDROP_TYPE = 3`, mismo tinte blanco 40 que el blur custom), se retira el
-`BackgroundImage` y se suspende la captura (`Direct2DBlurHelper.SetSuspended`). DWM compone el
-escritorio real a la cadencia del monitor: latencia cero. Al soltar (`WM_EXITSIZEMOVE`), el
-material nativo sigue visible hasta que llega el primer frame custom; recién ahí se apaga el
-Acrylic y se restaura el camino GPU (`CompleteHybridExit`), sin hueco negro. En Win10 no se
-activa: sigue el blur custom. Si el salto visual entre materiales molesta, la alternativa es
-usar el Acrylic nativo siempre en Win11.
+arrastre (`WM_ENTERSIZEMOVE`/`WM_SIZING`/`WM_MOVING`) se activa el **blur nativo de DWM**
+(`DwmExtendFrameIntoClientArea(-1)` + `ACCENT_ENABLE_BLURBEHIND`, **sin Acrylic** y sin
+`DWMWA_SYSTEMBACKDROP_TYPE = 3`), se retira el `BackgroundImage` y se suspende la captura
+(`Direct2DBlurHelper.SetSuspended`). DWM compone el escritorio real a la cadencia del monitor:
+latencia cero. Al soltar (`WM_EXITSIZEMOVE`), el material nativo sigue visible hasta que llega
+el primer frame custom; recién ahí se apaga y se restaura el camino GPU (`CompleteHybridExit`),
+sin hueco negro. En Win10 no se activa: sigue el blur custom.
+
+**Por qué se descartó el Acrylic (v1):** la primera versión usaba
+`ACCENT_ENABLE_ACRYLICBLURBEHIND` + `DWMWA_SYSTEMBACKDROP_TYPE = 3`. El usuario lo vio "feo"
+(tinte/grano del Acrylic, distinto del blur custom) y el material tampoco coincidía con el fondo
+real al quedar estático. El v2 usa blur gaussiano puro del compositor, sin tinte ni grano, que es
+lo más parecido al blur propio. `FWF_HYBRID_NATIVE=0` sigue siendo el opt-out.
 
 **Validación pendiente (usuario):** `FWF_DUMP_BACKDROP=1` → `backdrop fps` ~90–120 moviendo;
 con una ventana detrás, minimizarla/cerrarla y confirmar que el backdrop estático se actualiza
 sin mover el form; mover/redimensionar y confirmar que el arrastre ya no se siente con delay
-(el fondo pasa a Acrylic nativo) y que al soltar vuelve el look del blur custom. Para comparar
-sin híbrido: `FWF_HYBRID_NATIVE=0`. El log muestra `hibrido: Acrylic nativo ON` /
-`hibrido: blur custom restaurado`.
+(el fondo pasa a blur nativo puro) y que al soltar vuelve el look del blur custom. Para comparar
+sin híbrido: `FWF_HYBRID_NATIVE=0`. El log muestra `hibrido: blur nativo ON (arrastre)` /
+`hibrido: blur custom restaurado`. Si el salto de brillo al soltar molesta (el custom lleva tinte
+blanco 40 y el nativo puro no), se puede teñir el nativo con `GradientColor` o volver al custom.
 
 ### Tarea 8 - DPI en caliente (fix commiteado y validado)
 
