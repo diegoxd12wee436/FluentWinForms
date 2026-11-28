@@ -56,11 +56,12 @@
    `TEST: alpha del ripple, badge/layout y manifiesto`. Queda pendiente **badge de hijo no 0×0**
    (el test actual cubre un hijo 0×0).
 
-### Tarea 9 — Blur adaptativo al refresco (2026-11-26, implementado)
+### Tarea 9 — Blur adaptativo + híbrido nativo Win11 (2026-11-26/28)
 
 **Pedido:** que el Blur siga el refresco del monitor (120 Hz) y se vea fluido al mover/
 redimensionar; solo Win10/11, priorizando calidad. Se agrupa en dos commits: 1–3 (NOTES +
-rename + cadencia) y 4–5 (pipeline reducido + repintado).
+rename + cadencia) y 4–5 (pipeline reducido + repintado). Después el usuario reportó que, aun
+a 120 fps, mover la ventana se siente con un "tirón"/delay: se agregó el híbrido nativo de Win11.
 
 **Diagnóstico:** la GPU sí trabaja (D3D11 hardware + GaussianBlur). El coste real por frame es
 `BitBlt` de pantalla → downscale → blur GPU → **upscale a tamaño completo** → `Marshal.Copy` →
@@ -82,14 +83,31 @@ sus 8 hijos. Además `OnMoveBegin`/`OnMoveActivity` fijaban `BackdropIntervalMs 
 **Regresión detectada por el usuario (2026-11-26):** con el `Update()` condicionado al arrastre,
 el backdrop estático se quedaba congelado con la última captura; solo se refrescaba al mover la
 ventana. Causa: el worker a 120 Hz encolaba un `BeginInvoke` por frame y esa cola tiene más
-prioridad que `WM_PAINT` (prioridad baja), así que el paint del fondo no se procesaba. **Fix:**
-`OnBlurBackdrop` publica el frame en `_pendingBlurFrame` (descarta y libera el anterior) y
-programa como máximo un `ApplyPendingBlurBackdrop`; el apply hace `Update()` síncrono. Al salir
-de Blur o en `Dispose` se libera el frame pendiente para no filtrar el slot del worker.
+prioridad que `WM_PAINT` (prioridad baja), así que el paint del fondo no se procesaba. **Fix
+(`2e2029c`):** `OnBlurBackdrop` publica el frame en `_pendingBlurFrame` (píxeles + tamaño juntos;
+descarta y libera el anterior) y programa como máximo un `ApplyPendingBlurBackdrop`; el apply
+hace `Update()` síncrono. Al salir de Blur o en `Dispose` se libera el frame pendiente para no
+filtrar el slot del worker.
+
+**Híbrido Win11 (2026-11-28, este commit):** aun a 120 fps el movimiento se siente con delay
+porque el frame custom siempre llega 2–3 frames tarde (`captura → blur → handoff → paint`)
+mientras el borde y los controles se mueven al instante. **Solución:** durante el bucle modal de
+arrastre (`WM_ENTERSIZEMOVE`/`WM_SIZING`/`WM_MOVING`) se activa el **Acrylic nativo de Win11**
+(`DwmExtendFrameIntoClientArea(-1)` + `ACCENT_ENABLE_ACRYLICBLURBEHIND` +
+`DWMWA_SYSTEMBACKDROP_TYPE = 3`, mismo tinte blanco 40 que el blur custom), se retira el
+`BackgroundImage` y se suspende la captura (`Direct2DBlurHelper.SetSuspended`). DWM compone el
+escritorio real a la cadencia del monitor: latencia cero. Al soltar (`WM_EXITSIZEMOVE`), el
+material nativo sigue visible hasta que llega el primer frame custom; recién ahí se apaga el
+Acrylic y se restaura el camino GPU (`CompleteHybridExit`), sin hueco negro. En Win10 no se
+activa: sigue el blur custom. Si el salto visual entre materiales molesta, la alternativa es
+usar el Acrylic nativo siempre en Win11.
 
 **Validación pendiente (usuario):** `FWF_DUMP_BACKDROP=1` → `backdrop fps` ~90–120 moviendo;
-comparar con Acrylic; con una ventana detrás, minimizarla/cerrarla y confirmar que el backdrop
-estático se actualiza sin mover el form.
+con una ventana detrás, minimizarla/cerrarla y confirmar que el backdrop estático se actualiza
+sin mover el form; mover/redimensionar y confirmar que el arrastre ya no se siente con delay
+(el fondo pasa a Acrylic nativo) y que al soltar vuelve el look del blur custom. Para comparar
+sin híbrido: `FWF_HYBRID_NATIVE=0`. El log muestra `hibrido: Acrylic nativo ON` /
+`hibrido: blur custom restaurado`.
 
 ### Tarea 8 - DPI en caliente (fix commiteado y validado)
 

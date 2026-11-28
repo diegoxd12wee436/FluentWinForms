@@ -115,6 +115,7 @@ namespace FluentWinForms.Core
 
         private float _blurAmount = 20f;
         private volatile bool _running;
+        private volatile bool _suspended;
         private CancellationTokenSource? _cts;
         private bool _disposed;
 
@@ -229,9 +230,28 @@ namespace FluentWinForms.Core
             catch { }
         }
 
+        /// <summary>
+        /// Suspende/reanuda la producción de frames sin matar el hilo. El
+        /// híbrido de Win11 lo usa mientras el material nativo (Acrylic DWM)
+        /// cubre la ventana: no tiene sentido capturar ni difuminar por
+        /// detrás. Al reanudar se invalidan las firmas para forzar un frame
+        /// fresco aunque el escritorio no haya cambiado.
+        /// </summary>
+        public void SetSuspended(bool suspended)
+        {
+            _suspended = suspended;
+            if (!suspended)
+            {
+                Interlocked.Exchange(ref _bdLastTicks, 0);
+                Interlocked.Exchange(ref _bdLastSignature, 0);
+                Interlocked.Exchange(ref _bdLastCaptureSignature, 0);
+                Interlocked.Exchange(ref _gpuRetryTicks, 0);
+            }
+        }
+
         public void ForceImmediateRender(bool isDragging = false)
         {
-            if (!_running || _form.IsDisposed || !_form.IsHandleCreated || !_form.Visible) return;
+            if (_suspended || !_running || _form.IsDisposed || !_form.IsHandleCreated || !_form.Visible) return;
             // Arrastrar ya no baja a ~30 fps: el frame se pide a la cadencia
             // del monitor. `isDragging` se conserva por compatibilidad de API.
             _ = isDragging;
@@ -241,6 +261,7 @@ namespace FluentWinForms.Core
 
         private void ExecuteRender()
         {
+            if (_suspended) return;
             try
             {
                 if (_form.IsDisposed || !_form.IsHandleCreated) return;
