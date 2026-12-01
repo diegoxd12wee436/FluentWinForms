@@ -87,23 +87,91 @@ namespace FluentWinForms.Core
         [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
         [DllImport("gdi32.dll")] private static extern int GetDeviceCaps(IntPtr hdc, int index);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool EnumDisplaySettings(string? lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DEVMODE
+        {
+            private const int CCHDEVICENAME = 32;
+            private const int CCHFORMNAME = 32;
+
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = CCHDEVICENAME)]
+            public string? dmDeviceName;
+            public short dmSpecVersion;
+            public short dmDriverVersion;
+            public short dmSize;
+            public short dmDriverExtra;
+            public int dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = CCHFORMNAME)]
+            public string? dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel;
+            public int dmPelsWidth;
+            public int dmPelsHeight;
+            public int dmDisplayFlags;
+            public int dmDisplayFrequency;
+            public int dmICMMethod;
+            public int dmICMIntent;
+            public int dmMediaType;
+            public int dmDitherType;
+            public int dmReserved1;
+            public int dmReserved2;
+            public int dmPanningWidth;
+            public int dmPanningHeight;
+        }
 
         /// <summary>
-        /// Refresco real del monitor principal en Hz (60, 120, 144...). Se usa
-        /// para que el modo normal actualice el backdrop al ritmo de la pantalla
-        /// en vez de a una cadencia fija.
+        /// Nombre del dispositivo del monitor donde está el form (o del
+        /// primario si aún no hay handle). Se usa para consultar SU refresco,
+        /// no el del monitor primario.
         /// </summary>
-        private static int GetDisplayRefreshRate()
+        private static string? GetMonitorDeviceName(IntPtr hwnd)
         {
             try
             {
+                Screen? screen = hwnd != IntPtr.Zero ? Screen.FromHandle(hwnd) : Screen.PrimaryScreen;
+                return screen?.DeviceName;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// Refresco real del monitor indicado en Hz (60, 120, 144...). Se usa
+        /// para que el modo normal actualice el backdrop al ritmo de la
+        /// pantalla donde está la ventana, no al del monitor primario.
+        /// </summary>
+        private static int GetDisplayRefreshRate(string? deviceName)
+        {
+            try
+            {
+                const int ENUM_CURRENT_SETTINGS = -1;
+                var dm = new DEVMODE { dmSize = (short)Marshal.SizeOf<DEVMODE>() };
+                if (EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, ref dm) &&
+                    dm.dmDisplayFrequency > 1)
+                    return dm.dmDisplayFrequency;
+
+                // Fallback: DC del primario (EnumDisplaySettings puede fallar
+                // con algunos drivers; mejor una cadencia válida que 0).
                 const int VREFRESH = 116;
                 IntPtr dc = GetDC(IntPtr.Zero);
                 if (dc != IntPtr.Zero)
                 {
-                    int hz = GetDeviceCaps(dc, VREFRESH);
-                    ReleaseDC(IntPtr.Zero, dc);
-                    if (hz > 1) return hz;
+                    try
+                    {
+                        int hz = GetDeviceCaps(dc, VREFRESH);
+                        if (hz > 1) return hz;
+                    }
+                    finally { ReleaseDC(IntPtr.Zero, dc); }
                 }
             }
             catch { }
@@ -115,6 +183,7 @@ namespace FluentWinForms.Core
         // 🔥 NUESTRO MOTOR GPU
         private Direct2DBlurHelper? _d2dBlurHelper;
         private FormMessageHook? _formHook; // 🔥 INYECCIÓN: Hook del Compositor
+        private string? _lastMonitorDevice;
 
         private int _borderRadius = 12;
         private bool _transparentStyle = false;
@@ -523,11 +592,26 @@ namespace FluentWinForms.Core
 
             // El material nativo sigue visible hasta que el primer frame
             // custom esté pintado: la transición no muestra un hueco negro.
+            // Sin híbrido (Win10 u opt-out), el form ya está en el monitor
+            // destino: reaplicar la cadencia antes de que vuelva el custom.
             if (_hybridState != HybridBackdropState.Off)
                 BeginHybridExit();
+            else
+                ApplyBackdropRefreshMode();
 
             EnsureMoveThrottleTimer();
             _moveThrottleTimer!.Start();
+        }
+
+        /// <summary>
+        /// Cambió la resolución o el refresco de un monitor (WM_DISPLAYCHANGE).
+        /// Reaplicar la cadencia del backdrop custom; si el híbrido nativo está
+        /// cubriendo el arrastre, la nueva cadencia se aplicará al soltar.
+        /// </summary>
+        private void OnDisplayChange()
+        {
+            if (_backdropType != FormBackdropType.Blur) return;
+            ApplyBackdropRefreshMode();
         }
 
         /// <summary>
@@ -545,6 +629,19 @@ namespace FluentWinForms.Core
             // Respaldo si WM_ENTERSIZEMOVE se perdió: entrar al híbrido ya.
             if (WindowsVersionHelper.IsWindows11OrGreater())
                 EnterHybridNativeMode();
+
+            // En Win10 (o con el híbrido desactivado) el blur custom sigue
+            // activo durante el arrastre: si el form cruza a otro monitor,
+            // la cadencia debe seguirlo sin esperar a soltar.
+            if (_hybridState == HybridBackdropState.Off)
+            {
+                IntPtr hwnd = _targetForm != null && !_targetForm.IsDisposed && _targetForm.IsHandleCreated
+                    ? _targetForm.Handle
+                    : IntPtr.Zero;
+                string? deviceName = GetMonitorDeviceName(hwnd);
+                if (!string.Equals(deviceName, _lastMonitorDevice, StringComparison.OrdinalIgnoreCase))
+                    ApplyBackdropRefreshMode();
+            }
 
             if (!_moveThrottleActive)
             {
@@ -604,7 +701,13 @@ namespace FluentWinForms.Core
                 return;
             }
 
-            int hz = GetDisplayRefreshRate();
+            IntPtr hwnd = _targetForm != null && !_targetForm.IsDisposed && _targetForm.IsHandleCreated
+                ? _targetForm.Handle
+                : IntPtr.Zero;
+            string? deviceName = GetMonitorDeviceName(hwnd);
+            _lastMonitorDevice = deviceName;
+
+            int hz = GetDisplayRefreshRate(deviceName);
             int interval = Math.Max(1, (int)Math.Round(1000.0 / hz));
             _d2dBlurHelper.BackdropIntervalMs = interval;
 
@@ -1896,6 +1999,7 @@ namespace FluentWinForms.Core
         private class FormMessageHook : NativeWindow
         {
             private readonly ModernFormManager _manager;
+            private const int WM_DISPLAYCHANGE = 0x007E;
             private const int WM_SIZING = 0x0214;
             private const int WM_MOVING = 0x0216;
             private const int WM_ENTERSIZEMOVE = 0x0231;
@@ -1918,6 +2022,7 @@ namespace FluentWinForms.Core
                 if (m.Msg == WM_ENTERSIZEMOVE) _manager.OnMoveBegin();
                 else if (m.Msg == WM_EXITSIZEMOVE) _manager.OnMoveEnd();
                 else if (m.Msg == WM_MOVING || m.Msg == WM_SIZING) _manager.OnMoveActivity();
+                else if (m.Msg == WM_DISPLAYCHANGE) _manager.OnDisplayChange();
 
                 // No forzamos un render sincrónico aquí: ExecuteRender toma el
                 // lock del motor y bloqueaba el hilo UI detrás del blur en cada

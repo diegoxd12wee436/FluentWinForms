@@ -133,6 +133,25 @@ animación. `ResetMetrics()` reinicia también `_lastGcFrame`.
 crecimiento, el siguiente paso sería revisar finalizables nativos, no volver al GC
 bloqueante dentro del tick.
 
+### Tarea 11 — Refresco del monitor donde está la ventana (2026-11-30)
+
+**Problema:** `GetDisplayRefreshRate()` usaba `GetDC(IntPtr.Zero)` + `GetDeviceCaps(VREFRESH)`,
+que devuelve el monitor **primario**. Si el form estaba en un monitor secundario con otro
+refresco (p. ej. 60 Hz frente a 120/165 Hz), el backdrop custom corría a la cadencia equivocada.
+
+**Cambio:** `GetDisplayRefreshRate(string? deviceName)` usa
+`EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS)` con el dispositivo de
+`Screen.FromHandle(form.Handle)` (o el primario si aún no hay handle). Fallback al DC primario.
+La cadencia se recalcula al iniciar/finalizar el arrastre, al cambiar DPI y en
+`WM_DISPLAYCHANGE`; en Win10 (sin híbrido) `OnMoveActivity` detecta el cambio de monitor
+durante el arrastre y actualiza la cadencia. En Win11 el híbrido nativo cubre el arrastre y
+`BeginHybridExit` ya recalcula al soltar.
+
+**Verificación:** `DEVMODE` de 220 bytes; `EnumDisplaySettings` devuelve 120 Hz en este equipo
+(prueba temporal fuera del repo). Build 0/0. Queda pendiente la prueba visual multi-monitor
+del usuario: mover la ventana entre monitores con refrescos distintos y confirmar en
+`FWF_DUMP_BACKDROP` el Hz/intervalo del monitor destino.
+
 ### Tarea 8 - DPI en caliente (fix commiteado y validado)
 
 **Síntoma del usuario:** al pasar 125→100 los controles se recortan; a 150 el texto queda
