@@ -5,13 +5,21 @@
 
 ---
 
-## ESTADO ACTUAL (2026-11-26)
+## ESTADO ACTUAL (2026-11-30)
 
-- **Rama:** `feature/estabilizacion` sincronizada con `origin` en `8b66e49`; `main` intacta.
+- **Rama:** `feature/estabilizacion`; `origin` en `40fe900` y 3 commits de código locales
+  (`c2125c6`, `ce99224`, `3d69e0e`) + este commit de docs. `main` intacta (`ae1f469`).
+  Push pendiente: el entorno denegó `git push`; el usuario debe ejecutarlo.
+- **Híbrido de Blur v2 validado por el usuario (2026-11-30):** en Win11, arrastre/resize usan
+  blur nativo de DWM (`ACCENT_ENABLE_BLURBEHIND`, sin Acrylic); en reposo vuelve el blur GPU
+  custom. `FWF_HYBRID_NATIVE=0` lo desactiva. Detalle en Tarea 9.
+- **Ronda 2026-11-30 (commits `c2125c6`, `ce99224`, `3d69e0e`):** GC no bloqueante fuera del
+  tick (Tarea 10), refresco del monitor donde está la ventana (Tarea 11) y captura del backdrop
+  a ~30 Hz cuando el escritorio está quieto (Tarea 12). Build 0/0 en cada commit. Harness
+  pendiente de re-ejecutar por el usuario tras esta ronda.
 - **Funcional cerrado:** None, Blur y Acrylic funcionan; glow solucionado (`a0b6fb8`); RAM
-  estable. El Blur por GPU (`42acd5d`) usa D3D11 hardware + Direct2D GaussianBlur. El "~30 fps"
-  al mover era un throttle explícito (`BackdropIntervalMs = 33` en `OnMoveBegin`/
-  `OnMoveActivity`), no la GPU: ahora sigue el refresco del monitor.
+  estable. El Blur por GPU (`42acd5d`) usa D3D11 hardware + Direct2D GaussianBlur y sigue el
+  refresco del monitor (120 Hz en este equipo).
 - **Render Skia-only** (`02d24df`): sin fallback GDI en controles, borde ni glow; Acrylic intacto.
 - **Limpieza:** código muerto fuera (`476bb92`), proyecto reorganizado (`32523ba`), API no-op
   `UseSkia`/`UseSkiaGraphics` + andamiaje `DpiTrace` eliminados (`ff4138b`), automatizados
@@ -105,6 +113,10 @@ sin hueco negro. En Win10 no se activa: sigue el blur custom.
 (tinte/grano del Acrylic, distinto del blur custom) y el material tampoco coincidía con el fondo
 real al quedar estático. El v2 usa blur gaussiano puro del compositor, sin tinte ni grano, que es
 lo más parecido al blur propio. `FWF_HYBRID_NATIVE=0` sigue siendo el opt-out.
+
+**Limpieza de la v1 (revisión 2026-11-30):** no quedó código muerto del híbrido v1. La ruta de
+`EnableAcrylic`/`ACCENT_ENABLE_ACRYLICBLURBEHIND` sigue viva porque la usa `BackdropType.Acrylic`,
+que es independiente del híbrido de `Blur`.
 
 **Validación (usuario, 2026-11-30):** el usuario confirmó que el híbrido v2
 (`ACCENT_ENABLE_BLURBEHIND` sin Acrylic) está bien. Checklist para regresiones:

@@ -8,14 +8,15 @@
 |---|---|
 | Rama de trabajo | `feature/estabilizacion` |
 | `main` | **intacta** (`ae1f469`, no se toca) |
-| Última verificación | **2026-11-19** |
-| Commits | A+B `42fc8be`, handler `d67f15c`, ripple `7854f7f`; 2/4/5 `2dc1746`; docs `4a8f9d1`; Skia rápido `d8d650d`; harness/slnx `b3150cb`. Sin push. |
+| Última verificación | **2026-11-30** |
+| Commits | Híbrido v2 `0531812`; GC `c2125c6`; monitor `ce99224`; reposo `3d69e0e`; docs de esta ronda. `origin` en `40fe900`: **3 commits de código sin push** (el entorno denegó `git push`). |
 | Último build | **0 errores, 0 warnings** |
-| Entorno detectado | `DeviceDpi=120` (125%), `PerMonitorV2`, pantalla 1536×864 |
+| Entorno detectado | `PerMonitorV2`; monitor 1920×1080 @ **120 Hz** (medido con `EnumDisplaySettings`) |
 
-> **Estado actual:** ver `NOTES.md` → "ESTADO ACTUAL (2026-11-19)". 2/4/5 y la ronda Skia
-> rápida (translate/escala/badge/ripple/hit-test) aprobadas y commiteadas; harness/slnx
-> commiteado. Glow CSS en capa GDI+ revertido; decisión **Skia-only**; overlay Skia pendiente.
+> **Estado actual:** ver `NOTES.md` → "ESTADO ACTUAL (2026-11-30)". Híbrido de blur v2
+> validado por el usuario; ronda 2026-11-30 con GC no bloqueante, refresco del monitor donde
+> está la ventana y captura del backdrop a ~30 Hz en reposo. Build 0/0; harness pendiente de
+> re-ejecutar tras esta ronda.
 
 ---
 
@@ -460,6 +461,78 @@ más nítidos.
 
 ---
 
+## Ronda 2026-11-30 — Híbrido nativo, GC, monitor y captura en reposo
+
+**Estado:** híbrido v2 `VERIFIED` por el usuario; GC/monitor/reposo `FIXED-UNVERIFIED`
+(build 0/0, falta la prueba visual y el harness).
+
+### Híbrido de blur v2 (Win11) — `0531812`
+
+Durante el bucle modal de arrastre/resize (`WM_ENTERSIZEMOVE`/`WM_SIZING`/`WM_MOVING`) el
+fondo pasa a **blur nativo de DWM** (`DwmExtendFrameIntoClientArea(-1)` +
+`ACCENT_ENABLE_BLURBEHIND`, sin Acrylic) y se suspende la captura custom. Al soltar, el
+material nativo se mantiene hasta el primer frame custom y luego se restaura el blur GPU, sin
+hueco negro. En Win10 no se activa. Opt-out: `FWF_HYBRID_NATIVE=0`.
+
+Se descartó el Acrylic de la v1 (`ACCENT_ENABLE_ACRYLICBLURBEHIND` +
+`DWMWA_SYSTEMBACKDROP_TYPE=3`) porque el usuario lo vio "feo" (tinte/grano distinto del blur
+custom). No quedó código muerto de la v1: `EnableAcrylic` sigue siendo necesario para
+`BackdropType.Acrylic`.
+
+**Evidencia:** build 0/0; el usuario validó el v2 el 2026-11-30 ("está bien").
+
+### GC no bloqueante fuera del tick — `c2125c6`
+
+`AnimationManager.LoopInternal` hacía `GC.Collect()` cada 600 frames: un GC completo
+bloqueante cada 3,6–5 s a 120–165 Hz, en plena animación. Ahora el tick solo cuenta frames;
+`TryCollectGarbageOnIdle()` corre en el `finally` del loop (fin de ráfaga) con
+`GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: false)`, como máximo
+una vez cada 600 frames. `ResetMetrics()` reinicia `_lastGcFrame`.
+
+**Evidencia:** build 0/0. `AUDIT.md` → `FWF-ANIM-001` queda `FIXED-UNVERIFIED` hasta el
+harness/observación del usuario.
+
+### Refresco del monitor donde está la ventana — `ce99224`
+
+`GetDisplayRefreshRate()` usaba el DC primario (`GetDeviceCaps(VREFRESH)`), así que un form en
+un monitor secundario a 60 Hz corría a la cadencia del primario (o al revés).
+`GetDisplayRefreshRate(string? deviceName)` usa `EnumDisplaySettings` con el dispositivo de
+`Screen.FromHandle(form.Handle)`; fallback al DC primario. Se recalcula al iniciar/finalizar el
+arrastre, al cambiar DPI y en `WM_DISPLAYCHANGE`; en Win10 `OnMoveActivity` detecta el cambio
+de monitor durante el arrastre.
+
+**Evidencia:** `DEVMODE` de 220 bytes; `EnumDisplaySettings` devuelve 120 Hz en este equipo
+(prueba temporal fuera del repo). Build 0/0. Falta la prueba visual multi-monitor.
+
+### Captura en reposo a ~30 Hz — `3d69e0e`
+
+Con el escritorio quieto el worker seguía haciendo `BitBlt` de toda la ventana al refresco del
+monitor y calculando la firma. Ahora, si la firma de la captura no cambia durante 250 ms,
+`_idleBackdrop` sube el intervalo de captura a 33 ms (~30 Hz). El loop sigue despertando al
+refresco, así que al cambiar la escena vuelve a plena cadencia en ≤ 33 ms.
+`ResetIdleCapture()` reinicia la ventana en arrastre/resize/DPI/cambio de monitor/
+`RequestRender`/`BlurAmount`; en Win10 `OnMoveActivity` lo resetea en cada mensaje del bucle.
+El camino nativo del híbrido no cambia (suspende la captura).
+
+**Evidencia:** build 0/0. `FWF_DUMP_BACKDROP=1` con el escritorio quieto deja de emitir frames
+(`fps=0`: no hay nada nuevo que pintar, el blur no está congelado); al mover una ventana
+detrás debe actualizarse en ≤ 33 ms y volver a 90–120 fps. Arrastrar en Win10 debe seguir
+fluido.
+
+### Cómo probar esta ronda
+
+```powershell
+$env:FWF_BACKDROP="Blur"; $env:FWF_DUMP_BACKDROP="1"; $env:FWF_BLUR_AMOUNT="20"
+dotnet run --project FluentWinForms\FluentWinForms.csproj
+# 1) Win11: arrastrar/redimensionar -> blur nativo sin delay; al soltar vuelve el custom.
+# 2) Mover una ventana detrás con el form quieto -> el backdrop se actualiza en <=33 ms.
+# 3) Mover el form entre monitores de distinto Hz -> el log muestra el Hz/intervalo destino.
+# 4) Opcional: FWF_HYBRID_NATIVE=0 para comparar el arrastre sin híbrido.
+Remove-Item Env:\FWF_BACKDROP, Env:\FWF_DUMP_BACKDROP, Env:\FWF_BLUR_AMOUNT, Env:\FWF_HYBRID_NATIVE
+```
+
+---
+
 ## Pruebas pendientes del usuario
 
 | # | Bug | Qué probar | Estado |
@@ -470,6 +543,10 @@ más nítidos.
 | 4 | C | `BackdropPerformanceMode`: normal (fluido) vs rendimiento (menos CPU) | ⏳ pendiente |
 | 5 | C | RAM estable (<100 MB) tras mover un rato | ✅ medido (88 MB) |
 | 5 | D | Cambiar escala/monitor con la app abierta: borde y blur alineados | ⏳ pendiente |
+| 6 | E | Híbrido v2 (Win11): arrastrar/redimensionar sin delay; al soltar vuelve el blur custom | ✅ `VERIFIED` (2026-11-30) |
+| 7 | E | Mover el form entre monitores de distinto Hz: el log muestra el intervalo del destino | ⏳ pendiente |
+| 8 | E | Escritorio quieto: `fps=0`; mover algo detrás: actualiza en ≤ 33 ms | ⏳ pendiente |
+| 9 | E | Hover/click/ripple sin hitch; RAM estable en el harness tras el GC no bloqueante | ⏳ pendiente |
 
 ### Tanda única de pruebas (C iteración 2 + D)
 
@@ -492,6 +569,7 @@ Remove-Item Env:\FWF_BACKDROP, Env:\FWF_BLUR_AMOUNT, Env:\FWF_BORDER_THICKNESS, 
 | 2026-11-18 | C | ⚠️ parcial | sin parpadeo y halos OK, pero "parece que va a 12 fps", "se ve como tomando fotos", "muy borroso incluso con 1" → iteración 2 |
 | 2026-11-18 | C | ⚠️ parcial | "ni siquiera es live, solo una screen y empeoró"; "el blur se ve feo, mirá el ModernGlassPanel" → iteración 3 (live + receta del panel) |
 | 2026-11-18 | C | ⚠️ parcial | "parece un monitor de captura"; pide modo rendimiento + modo normal vsync; reporta RAM a ~200 MB → iteración 4 (modos + fix de memoria) |
+| 2026-11-30 | E | ✅ PASS | Híbrido v2: "está bien"; blur nativo en arrastre, custom al soltar |
 
 ---
 
@@ -506,6 +584,7 @@ Remove-Item Env:\FWF_BACKDROP, Env:\FWF_BLUR_AMOUNT, Env:\FWF_BORDER_THICKNESS, 
 | `FWF_BORDER_THICKNESS=<n>` | Fuerza el grosor del borde (necesario para ver el overlay). |
 | `FWF_USE_SKIA=1\|0` | Fuerza el motor Skia del borde. |
 | `FWF_FAKE_DPI=<n>` | Simula un cambio de DPI a los 2.5 s (prueba la invalidación de cachés). |
+| `FWF_HYBRID_NATIVE=0` | Desactiva el blur nativo de DWM durante el arrastre en Win11 (vuelve al blur custom). |
 
 **Receta para probar B y C sin tocar `Form1.Designer.cs`:**
 
@@ -524,11 +603,11 @@ Todos son solo diagnóstico y no cambian el comportamiento si la variable no est
 ## Rollback
 
 ```powershell
-# Bug A + B (todo lo commiteado)
-git checkout -- FluentWinForms/Core/Direct2DBlurHelper.cs FluentWinForms/Core/ModernFormManager.cs
+# Código del blur (GPU/híbrido, GC, monitor, reposo)
+git revert 3d69e0e ce99224 c2125c6 0531812
 
 # Documentos
-git checkout -- AUDIT.md PROGRESS.md
+git checkout -- AUDIT.md PROGRESS.md NOTES.md
 ```
 
 `FluentWinForms/Form1.Designer.cs` **nunca** se incluye: es tu archivo de trabajo.
