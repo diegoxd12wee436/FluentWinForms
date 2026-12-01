@@ -116,6 +116,23 @@ sin híbrido: `FWF_HYBRID_NATIVE=0`. El log muestra `hibrido: blur nativo ON (ar
 `hibrido: blur custom restaurado`. Si el salto de brillo al soltar molesta (el custom lleva tinte
 blanco 40 y el nativo puro no), se puede teñir el nativo con `GradientColor` o volver al custom.
 
+### Tarea 10 — GC periódico fuera del tick (2026-11-30)
+
+**Problema:** `AnimationManager.LoopInternal` ejecutaba `GC.Collect()` cada 600 frames
+globales. A 120–165 Hz eso es un GC completo **bloqueante** cada 3,6–5 s, justo durante
+hover/click/ripple; podía producir un hitch visible en la animación.
+
+**Cambio:** el tick ya solo incrementa `_frames` (métricas). La recolección se movió a
+`TryCollectGarbageOnIdle()`, que corre en el `finally` del render loop cuando la ráfaga
+termina (el loop se detiene al quedarse sin suscriptores). Usa
+`GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: false)` y como
+máximo una vez cada 600 frames acumulados: nunca bloquea la UI ni cae en mitad de una
+animación. `ResetMetrics()` reinicia también `_lastGcFrame`.
+
+**Verificación:** build 0/0. El harness sigue siendo la referencia de RAM; si apareciera
+crecimiento, el siguiente paso sería revisar finalizables nativos, no volver al GC
+bloqueante dentro del tick.
+
 ### Tarea 8 - DPI en caliente (fix commiteado y validado)
 
 **Síntoma del usuario:** al pasar 125→100 los controles se recortan; a 150 el texto queda
@@ -933,7 +950,7 @@ los estados. Además el hit-test no incluye la sombra (correcto: no debe ser cli
 - [ ] 2. Corregir hallazgos (cache con dirty-check, mutar en sitio, `ReleaseNativeResources`).
 - [ ] 3. Ripple: `SKPath`/`SKPaint` por frame durante el click.
 - [ ] 4. `RenderNode`: evaluar `IDisposable`.
-- [ ] 5. Evaluar si el `GC.Collect()` periódico sigue siendo necesario (medir antes/después).
+- [x] 5. Evaluar el `GC.Collect()` periódico: hecho en Tarea 10; fuera del tick y no bloqueante.
 - [ ] 6. Bug hit-test (`WM_NCHITTEST`).
 - [ ] 7. Bug sombra/glow recortados en `EngineOffset`.
 

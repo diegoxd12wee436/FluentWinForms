@@ -48,6 +48,11 @@ namespace FluentWinForms.Core
         private const int CompactEveryTicks = 120;
         private static int _tickCounter = 0;
 
+        // Recolección de seguridad fuera del tick: como máximo una vez cada
+        // GcIdleFrameThreshold frames, y solo cuando el loop se detiene.
+        private const int GcIdleFrameThreshold = 600;
+        private static long _lastGcFrame = 0;
+
         // Adaptive behavior
         private static bool _adaptiveEnabled = true;
         private static double _adaptiveCpuThreshold = 0.70;
@@ -213,6 +218,24 @@ namespace FluentWinForms.Core
             }
         }
 
+        /// <summary>
+        /// Recolección de seguridad al terminar una ráfaga de animación.
+        /// No bloqueante y como máximo una vez cada <see cref="GcIdleFrameThreshold"/>
+        /// frames: forzarla dentro del tick provocaba un GC completo (STW)
+        /// cada ~3.6 s a 165 Hz, justo en mitad de la animación.
+        /// </summary>
+        private static void TryCollectGarbageOnIdle()
+        {
+            try
+            {
+                long frames = Interlocked.Read(ref _frames);
+                if (frames - Interlocked.Read(ref _lastGcFrame) < GcIdleFrameThreshold) return;
+                Interlocked.Exchange(ref _lastGcFrame, frames);
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: false);
+            }
+            catch { }
+        }
+
         public static void Register(ModernControlBase c)
         {
             if (c == null) return;
@@ -321,13 +344,10 @@ namespace FluentWinForms.Core
                         try { if (currentSubs[i].TryGetTarget(out var c)) c.AnimationTick((float)dt); } catch { }
                     }
 
-                    // Recolección periódica UNA vez por frame global (antes cada
-                    // control la ejecutaba en el mismo frame: N recolecciones).
-                    long frame = Interlocked.Increment(ref _frames);
-                    if (frame > 0 && (frame % 600) == 0)
-                    {
-                        try { GC.Collect(); } catch { }
-                    }
+                    // Solo métricas: la recolección forzada se movió al final
+                    // de la ráfaga (ver TryCollectGarbageOnIdle). Un GC
+                    // bloqueante cada 600 frames caía en plena animación.
+                    Interlocked.Increment(ref _frames);
 
                     try { FrameTicked?.Invoke(dt); } catch { }
                     lock (_metricsLock)
@@ -385,6 +405,7 @@ namespace FluentWinForms.Core
                 _isRunning = false;
                 sw.Stop();
                 RestoreTimePeriod();
+                TryCollectGarbageOnIdle();
             }
         }
 
@@ -423,6 +444,7 @@ namespace FluentWinForms.Core
             lock (_metricsLock)
             {
                 _frames = 0; _accDt = 0; _frameDrops = 0; _maxDt = 0; _forcedFrames = 0;
+                Interlocked.Exchange(ref _lastGcFrame, 0);
                 Array.Clear(_frameTimes, 0, FrameHistorySize);
                 _uptime.Restart();
             }
