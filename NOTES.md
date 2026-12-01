@@ -106,7 +106,9 @@ sin hueco negro. En Win10 no se activa: sigue el blur custom.
 real al quedar estático. El v2 usa blur gaussiano puro del compositor, sin tinte ni grano, que es
 lo más parecido al blur propio. `FWF_HYBRID_NATIVE=0` sigue siendo el opt-out.
 
-**Validación pendiente (usuario):** `FWF_DUMP_BACKDROP=1` → `backdrop fps` ~90–120 moviendo;
+**Validación (usuario, 2026-11-30):** el usuario confirmó que el híbrido v2
+(`ACCENT_ENABLE_BLURBEHIND` sin Acrylic) está bien. Checklist para regresiones:
+`FWF_DUMP_BACKDROP=1` → `backdrop fps` ~90–120 moviendo;
 con una ventana detrás, minimizarla/cerrarla y confirmar que el backdrop estático se actualiza
 sin mover el form; mover/redimensionar y confirmar que el arrastre ya no se siente con delay
 (el fondo pasa a blur nativo puro) y que al soltar vuelve el look del blur custom. Para comparar
@@ -959,7 +961,7 @@ y búsqueda dirigida de allocations por frame y recursos nativos.
 | R1 | `Rendering.cs:819` | `_sharedPaint.Shader?.Dispose()` podría disponer `_cachedBaseGradientShader` si una rama deja el shader asignado. Hoy las ramas lo anulan (866) pero es frágil. **No se toca sin reproducir.** |
 | R2 | `Animation.cs:323-326` | `GC.Collect()` por control cada 600 frames globales (`AnimationManager.Frames`): con N controles animando se ejecutan N recolecciones en el mismo frame. **Tarea 5**: medir RAM antes/después antes de tocar. |
 | R3 | `RenderNode` | Ya tiene caches por nodo y `ReleaseNativeResources()`; **no implementa `IDisposable`** formal (Tarea 4: evaluar, no obligatorio). |
-| R4 | `ModernControlBase.Dispose` | Correcto: desuscribe tema, `DisposeAnimations`, `ClearCaches`, `ReleaseNativeResources` y dispone paint/font/path/shader/gdiWrapper/canvas/bitmap/clipPath. Sin fugas evidentes. |
+| R4 | `ModernControlBase.Dispose` | Correcto: desuscribe tema, `DisposeAnimations`, `ClearCaches`, `ReleaseNativeResources` y dispone paint/font/path/shader/presentationBitmap/canvas/bitmap/clipPath. Sin fugas evidentes. |
 | R5 | `RenderNode` caches | Sombra se hornea solo si `filterDirty`; gradientes/acrylic con dirty-check. Correcto. |
 
 ### Lo que NO se pudo verificar
