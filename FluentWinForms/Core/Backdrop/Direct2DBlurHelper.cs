@@ -107,6 +107,14 @@ namespace FluentWinForms.Core
         private long _bdLastSignature;
         private long _bdLastCaptureSignature;
         private int _bdInFlight;
+
+        // Cadencia de reposo: si la captura no cambia durante un tiempo, el
+        // BitBlt baja a ~30 Hz. El loop sigue despertando al refresco del
+        // monitor, así que al cambiar la escena vuelve a 120/165 Hz en <= 33 ms.
+        private const int IdleBackdropIntervalMs = 33;
+        private const int IdleBackdropDelayMs = 250;
+        private volatile bool _idleBackdrop;
+        private long _bdLastCaptureChangeTicks;
         private long _bdLastEnqueueTicks;
         private static int _dumpDone;
         private int _bdLastRadius;
@@ -139,6 +147,7 @@ namespace FluentWinForms.Core
                     // con el escritorio quieto el early-return no dejaría
                     // re-difuminar. Todo bajo el lock para que el hilo de render
                     // no reescriba las firmas con el frame viejo.
+                    ResetIdleCapture();
                     Interlocked.Exchange(ref _bdLastTicks, 0);
                     Interlocked.Exchange(ref _bdLastSignature, 0);
                     Interlocked.Exchange(ref _bdLastCaptureSignature, 0);
@@ -168,7 +177,13 @@ namespace FluentWinForms.Core
             // si la UI está pintando, el render esperaba ~20 ms y el pipeline
             // quedaba serializado. Los bounds se cachean desde eventos (hilo UI)
             // y el worker solo lee la instantánea. Se desuscriben en Dispose.
-            _boundsChangedHandler = (s, e) => _updateBoundsAction();
+            _boundsChangedHandler = (s, e) =>
+            {
+                _updateBoundsAction();
+                // Mover/redimensionar (aunque sea por código) debe capturar
+                // al refresco pleno, no esperar la cadencia de reposo.
+                ResetIdleCapture();
+            };
             _form.LocationChanged += _boundsChangedHandler;
             _form.SizeChanged += _boundsChangedHandler;
             _updateBoundsAction();
@@ -179,6 +194,7 @@ namespace FluentWinForms.Core
             if (_running || _form.IsDisposed) return;
             _running = true;
             _cts = new CancellationTokenSource();
+            ResetIdleCapture();
 
             SetWindowDisplayAffinity(_form.Handle, WDA_EXCLUDEFROMCAPTURE);
 
@@ -242,6 +258,7 @@ namespace FluentWinForms.Core
             _suspended = suspended;
             if (!suspended)
             {
+                ResetIdleCapture();
                 Interlocked.Exchange(ref _bdLastTicks, 0);
                 Interlocked.Exchange(ref _bdLastSignature, 0);
                 Interlocked.Exchange(ref _bdLastCaptureSignature, 0);
@@ -359,12 +376,26 @@ namespace FluentWinForms.Core
         }
 
         /// <summary>
+        /// Fuerza la captura a cadencia plena tras una interacción (arrastre,
+        /// resize, DPI, cambio de monitor): si el escritorio estaba quieto, el
+        /// primer frame no debe esperar el intervalo de reposo.
+        /// </summary>
+        public void ResetIdleCapture()
+        {
+            _idleBackdrop = false;
+            // Arranca la ventana de 250 ms desde ahora: si la escena sigue
+            // quieta, la captura baja a ~30 Hz; si cambia, vuelve al refresco.
+            Interlocked.Exchange(ref _bdLastCaptureChangeTicks, Stopwatch.GetTimestamp());
+        }
+
+        /// <summary>
         /// Pide un frame al worker sin bloquear al que llama. Es lo que se usa
         /// desde el hilo UI (resize, DPI): `ForceImmediateRender` ejecuta
         /// BitBlt + blur bajo el lock y bloquea la UI.
         /// </summary>
         public void RequestRender()
         {
+            ResetIdleCapture();
             Interlocked.Exchange(ref _bdLastTicks, 0);
             Interlocked.Exchange(ref _bdLastCaptureSignature, 0);
         }
@@ -377,6 +408,7 @@ namespace FluentWinForms.Core
         public void NotifyDpiChanged()
         {
             _dpiDirty = true;
+            ResetIdleCapture();
             Interlocked.Exchange(ref _bdLastTicks, 0);
             Interlocked.Exchange(ref _bdLastSignature, 0);
             Interlocked.Exchange(ref _bdLastCaptureSignature, 0);
@@ -479,6 +511,7 @@ namespace FluentWinForms.Core
             else
             {
                 // Reactivar sin arrastrar un cooldown de un fallo anterior.
+                ResetIdleCapture();
                 Interlocked.Exchange(ref _gpuRetryTicks, 0);
             }
         }
@@ -587,6 +620,7 @@ namespace FluentWinForms.Core
             long now = Stopwatch.GetTimestamp();
             long last = Interlocked.Read(ref _bdLastTicks);
             int interval = Math.Max(1, BackdropIntervalMs);
+            if (_idleBackdrop) interval = Math.Max(interval, IdleBackdropIntervalMs);
             if (last != 0 && (now - last) * 1000L / Stopwatch.Frequency < interval) return false;
 
             Interlocked.Exchange(ref _bdLastTicks, now);
@@ -605,7 +639,22 @@ namespace FluentWinForms.Core
             // de difuminar).
             int captureBytes = w * h * 4;
             long captureSignature = ComputeSignaturePtr(_dibBits, captureBytes);
-            if (captureSignature == _bdLastCaptureSignature) return;
+            if (captureSignature == _bdLastCaptureSignature)
+            {
+                // Escritorio quieto: tras IdleBackdropDelayMs sin cambios,
+                // bajar el BitBlt a ~30 Hz. El loop sigue despertando al
+                // refresco del monitor y BackdropDue aplica el intervalo;
+                // al cambiar la captura se vuelve al refresco pleno.
+                long nowTicks = Stopwatch.GetTimestamp();
+                long lastChange = Interlocked.Read(ref _bdLastCaptureChangeTicks);
+                if (!_idleBackdrop && lastChange != 0 &&
+                    (nowTicks - lastChange) * 1000L / Stopwatch.Frequency >= IdleBackdropDelayMs)
+                    _idleBackdrop = true;
+                return;
+            }
+
+            _idleBackdrop = false;
+            Interlocked.Exchange(ref _bdLastCaptureChangeTicks, Stopwatch.GetTimestamp());
 
             // Intensidad en píxeles físicos. Con sigma < 1 px no se difumina
             // (sería invisible); a partir de ahí, siempre.

@@ -635,6 +635,10 @@ namespace FluentWinForms.Core
             // la cadencia debe seguirlo sin esperar a soltar.
             if (_hybridState == HybridBackdropState.Off)
             {
+                // El blur custom sigue activo: no dejar que la cadencia de
+                // reposo limite la captura mientras el usuario arrastra.
+                _d2dBlurHelper.ResetIdleCapture();
+
                 IntPtr hwnd = _targetForm != null && !_targetForm.IsDisposed && _targetForm.IsHandleCreated
                     ? _targetForm.Handle
                     : IntPtr.Zero;
@@ -710,6 +714,8 @@ namespace FluentWinForms.Core
             int hz = GetDisplayRefreshRate(deviceName);
             int interval = Math.Max(1, (int)Math.Round(1000.0 / hz));
             _d2dBlurHelper.BackdropIntervalMs = interval;
+            // Un arrastre/resize/DPI no debe esperar el intervalo de reposo.
+            _d2dBlurHelper.ResetIdleCapture();
 
             if (Environment.GetEnvironmentVariable("FWF_DUMP_BACKDROP") == "1")
             {

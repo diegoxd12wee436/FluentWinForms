@@ -152,6 +152,27 @@ durante el arrastre y actualiza la cadencia. En Win11 el híbrido nativo cubre e
 del usuario: mover la ventana entre monitores con refrescos distintos y confirmar en
 `FWF_DUMP_BACKDROP` el Hz/intervalo del monitor destino.
 
+### Tarea 12 — Cadencia de captura en reposo (2026-11-30)
+
+**Problema:** con la ventana activa y el escritorio quieto, el worker seguía haciendo
+`BitBlt` de toda la ventana al refresco del monitor (120/165 Hz) y calculando la firma.
+El blur y el repintado ya se saltaban por firma, pero la captura seguía costando CPU/batería.
+
+**Cambio:** en `Direct2DBlurHelper`, si la firma de la captura no cambia durante
+`IdleBackdropDelayMs` (250 ms), `_idleBackdrop` pasa a `true` y `BackdropDue` sube el
+intervalo de captura a `IdleBackdropIntervalMs` (33 ms, ~30 Hz). El render loop sigue
+despertando al refresco del monitor, así que al cambiar la escena la siguiente captura
+(en ≤ 33 ms) vuelve al refresco pleno. `ResetIdleCapture()` reinicia la ventana en
+arrastre/resize/DPI/cambio de monitor/`RequestRender`/`BlurAmount`; en Win10
+`OnMoveActivity` lo resetea en cada mensaje del bucle para no limitar el arrastre. El
+camino nativo del híbrido no cambia (suspende la captura).
+
+**Verificación:** build 0/0. Prueba visual: con el escritorio quieto, `FWF_DUMP_BACKDROP=1`
+debe dejar de emitir frames (`fps=0`; el blur no está congelado, simplemente no hay nada
+nuevo que pintar); al mover una ventana detrás debe actualizarse en ≤ 33 ms y volver a
+90–120 fps; arrastrar el form en Win10 debe seguir fluido. Si el primer frame tras mover
+algo detrás se notara, reducir `IdleBackdropIntervalMs` a 16 ms (60 Hz).
+
 ### Tarea 8 - DPI en caliente (fix commiteado y validado)
 
 **Síntoma del usuario:** al pasar 125→100 los controles se recortan; a 150 el texto queda
