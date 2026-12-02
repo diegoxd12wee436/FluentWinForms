@@ -8,15 +8,16 @@
 |---|---|
 | Rama de trabajo | `feature/estabilizacion` |
 | `main` | **intacta** (`ae1f469`, no se toca) |
-| Última verificación | **2026-11-30** |
-| Commits | Híbrido v2 `0531812`; GC `c2125c6`; monitor `ce99224`; reposo `3d69e0e`; docs de esta ronda. `origin` en `40fe900`: **3 commits de código sin push** (el entorno denegó `git push`). |
+| Última verificación | **2026-12-02** (build 0/0; prueba visual pendiente) |
+| Commits | Híbrido v2 `0531812`; GC `c2125c6`; monitor `ce99224`; reposo `3d69e0e`; docs `c098424`; Blur nativo permanente (este commit). `origin` en `40fe900`: **5 commits sin push** (el entorno denegó `git push`). |
 | Último build | **0 errores, 0 warnings** |
 | Entorno detectado | `PerMonitorV2`; monitor 1920×1080 @ **120 Hz** (medido con `EnumDisplaySettings`) |
 
-> **Estado actual:** ver `NOTES.md` → "ESTADO ACTUAL (2026-11-30)". Híbrido de blur v2
+> **Estado actual:** ver `NOTES.md` → "ESTADO ACTUAL (2026-12-02)". Híbrido de blur v2
 > validado por el usuario; ronda 2026-11-30 con GC no bloqueante, refresco del monitor donde
 > está la ventana y captura del backdrop a ~30 Hz en reposo. Build 0/0; harness pendiente de
-> re-ejecutar tras esta ronda.
+> re-ejecutar tras esta ronda. **2026-12-01:** el Blur de Win11 pasa a blur nativo de DWM
+> permanente (sin transición al custom); pendiente de validación visual.
 
 ---
 
@@ -533,6 +534,66 @@ Remove-Item Env:\FWF_BACKDROP, Env:\FWF_DUMP_BACKDROP, Env:\FWF_BLUR_AMOUNT, Env
 
 ---
 
+## Ronda 2026-12-01 — Blur nativo permanente en Win11
+
+**Estado:** `FIXED-UNVERIFIED` (build 0/0; falta la prueba visual del usuario).
+
+**Pedido:** la transición del híbrido v2 (nativo al arrastrar → custom al soltar) se ve fea.
+Dejar el backdrop blur nativo de Windows **siempre**; se acepta que `BlurAmount` no aplique en
+Win11 porque el material nativo no expone intensidad.
+
+**Cambio:** `BackdropType.Blur` en Win11 activa `EnableNativeBlur()` al aplicar los efectos y
+se queda ahí: marco DWM extendido + `ACCENT_ENABLE_BLURBEHIND` (sin Acrylic, sin tinte). No se
+crea ni arranca `Direct2DBlurHelper` en ese camino, así que no hay captura, handoff ni repintado
+por frame: desaparece la transición nativo→custom. Se eliminó la máquina de estados
+`HybridBackdropState` y sus métodos de entrada/salida.
+
+- `BlurAmount`, `BackdropPerformanceMode` y `FWF_BLUR_AMOUNT` solo afectan al blur custom de
+  Win10 o al fallback; en Win11 no cambian la intensidad nativa.
+- `FWF_HYBRID_NATIVE=0` sigue siendo el opt-out (vuelve al custom en Win11 para comparar).
+- Si `EnableNativeBlur()` falla, se limpian los atributos parciales y arranca el blur custom.
+- Al cambiar a `None`/`Acrylic`, `TransparentStyle` o `Dispose` se retira el material nativo.
+- Acrylic y None quedan intactos. El motor custom se conserva para Win10/fallback; su limpieza
+  definitiva queda para después de validar este cambio.
+
+**Endurecimiento tras la revisión (2026-12-01):**
+- `EnableNativeBlur()` comprueba el HRESULT de `DwmExtendFrameIntoClientArea` y el BOOL de
+  `SetWindowCompositionAttribute`; si DWM rechaza el material, cae al blur custom en vez de
+  dejar la ventana negra con el motor custom detenido.
+- `HandleCreated` se suscribe siempre y reaplica el material nativo si el HWND se recrea.
+- El camino nativo activa doble buffer.
+- La `BackgroundImage` y su `BackgroundImageLayout` se conservan durante toda la sesión de Blur
+  y se restauran al salir solo si el usuario no puso otra; en custom se capturan antes de cada
+  reemplazo del frame, incluida una imagen/layout nuevos a mitad de sesión. Al entrar en nativo
+  se retira la imagen y se libera/anula el helper custom con `SafeDispose`. Los controles
+  ambientales vuelven con `ResetBackColor()` y los explícitos recuperan su color
+  (`TypeDescriptor`). Limitación conocida: `BackgroundImage = null` a mitad de Blur no se
+  distingue del null interno y puede reaparecer la imagen anterior al salir.
+- `Direct2DBlurHelper.Stop()` libera el `CancellationTokenSource` del worker (fuga preexistente
+  amplificada por crear/destruir helpers al entrar en nativo y al reasignar `TargetForm`).
+- Harness adaptado: `IsNativeBlurActive` distingue el modo nativo; en nativo los checks exigen
+  `BackgroundImage == null` y `_d2dBlurHelper == null`; el toggle valida la transición y omite
+  como SKIP las métricas GPU; throttle valida `_inMoveLoop` en nativo y blur live se omite. El
+  toggle exige además que Acrylic deje `BackgroundImage == null`.
+
+**Evidencia:** build 0/0. Harness pendiente de que lo ejecute el usuario. Pendiente la prueba
+visual: blur nativo quieto y en movimiento sin salto de brillo, arrastre fluido, borde
+Skia/controles correctos, y limpieza al cambiar de backdrop o de monitor/DPI.
+
+### Cómo probar esta ronda
+
+```powershell
+$env:FWF_BACKDROP="Blur"; $env:FWF_DUMP_BACKDROP="1"
+dotnet run --project FluentWinForms\FluentWinForms.csproj
+# 1) Quieto: la ventana debe mostrar el blur nativo de Windows (sin frames custom).
+# 2) Arrastrar/redimensionar: mismo material, sin transición ni salto de brillo al soltar.
+# 3) Cambiar a Acrylic/None: no debe quedar el blur nativo pegado.
+# 4) Opcional: FWF_HYBRID_NATIVE=0 para comparar con el blur custom.
+Remove-Item Env:\FWF_BACKDROP, Env:\FWF_DUMP_BACKDROP, Env:\FWF_HYBRID_NATIVE
+```
+
+---
+
 ## Pruebas pendientes del usuario
 
 | # | Bug | Qué probar | Estado |
@@ -543,10 +604,13 @@ Remove-Item Env:\FWF_BACKDROP, Env:\FWF_DUMP_BACKDROP, Env:\FWF_BLUR_AMOUNT, Env
 | 4 | C | `BackdropPerformanceMode`: normal (fluido) vs rendimiento (menos CPU) | ⏳ pendiente |
 | 5 | C | RAM estable (<100 MB) tras mover un rato | ✅ medido (88 MB) |
 | 5 | D | Cambiar escala/monitor con la app abierta: borde y blur alineados | ⏳ pendiente |
-| 6 | E | Híbrido v2 (Win11): arrastrar/redimensionar sin delay; al soltar vuelve el blur custom | ✅ `VERIFIED` (2026-11-30) |
+| 6 | E | Híbrido v2 (Win11): arrastrar/redimensionar sin delay; al soltar vuelve el blur custom | ✅ `VERIFIED` (2026-11-30); superado por el nativo permanente |
 | 7 | E | Mover el form entre monitores de distinto Hz: el log muestra el intervalo del destino | ⏳ pendiente |
 | 8 | E | Escritorio quieto: `fps=0`; mover algo detrás: actualiza en ≤ 33 ms | ⏳ pendiente |
 | 9 | E | Hover/click/ripple sin hitch; RAM estable en el harness tras el GC no bloqueante | ⏳ pendiente |
+| 10 | E | Blur nativo permanente: quieto y en movimiento, sin transición ni salto de brillo | ⏳ pendiente |
+| 11 | E | Cambiar Blur → Acrylic/None: no debe quedar el material nativo pegado | ⏳ pendiente |
+| 12 | E | `BlurAmount`/`FWF_BLUR_AMOUNT` no cambian el blur en Win11; sí en Win10/fallback | ⏳ pendiente |
 
 ### Tanda única de pruebas (C iteración 2 + D)
 

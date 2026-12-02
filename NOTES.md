@@ -5,14 +5,18 @@
 
 ---
 
-## ESTADO ACTUAL (2026-11-30)
+## ESTADO ACTUAL (2026-12-02)
 
-- **Rama:** `feature/estabilizacion`; `origin` en `40fe900` y 3 commits de código locales
-  (`c2125c6`, `ce99224`, `3d69e0e`) + este commit de docs. `main` intacta (`ae1f469`).
-  Push pendiente: el entorno denegó `git push`; el usuario debe ejecutarlo.
+- **Rama:** `feature/estabilizacion`; `origin` en `40fe900` y 5 commits locales
+  (`c2125c6`, `ce99224`, `3d69e0e`, `c098424` y este commit de Blur nativo). `main` intacta
+  (`ae1f469`). Push pendiente: el entorno denegó `git push`; el usuario debe ejecutarlo.
 - **Híbrido de Blur v2 validado por el usuario (2026-11-30):** en Win11, arrastre/resize usan
   blur nativo de DWM (`ACCENT_ENABLE_BLURBEHIND`, sin Acrylic); en reposo vuelve el blur GPU
   custom. `FWF_HYBRID_NATIVE=0` lo desactiva. Detalle en Tarea 9.
+- **Cambio en curso (2026-12-01):** el usuario pidió dejar `Blur` con el material nativo de
+  Windows **siempre** porque la transición nativo→custom se veía fea; `BlurAmount` deja de
+  aplicar en Win11 (el material nativo no expone intensidad). Detalle en Tarea 13. Pendiente
+  de validación visual del usuario.
 - **Ronda 2026-11-30 (commits `c2125c6`, `ce99224`, `3d69e0e`):** GC no bloqueante fuera del
   tick (Tarea 10), refresco del monitor donde está la ventana (Tarea 11) y captura del backdrop
   a ~30 Hz cuando el escritorio está quieto (Tarea 12). Build 0/0 en cada commit. Harness
@@ -128,6 +132,10 @@ sin híbrido: `FWF_HYBRID_NATIVE=0`. El log muestra `hibrido: blur nativo ON (ar
 `hibrido: blur custom restaurado`. Si el salto de brillo al soltar molesta (el custom lleva tinte
 blanco 40 y el nativo puro no), se puede teñir el nativo con `GradientColor` o volver al custom.
 
+**Superado (2026-12-01):** el usuario pidió no volver al custom al soltar; el híbrido se
+reemplaza por el blur nativo permanente (Tarea 13). El checklist anterior sigue sirviendo para
+comprobar que el material nativo se mantiene quieto y en movimiento.
+
 ### Tarea 10 — GC periódico fuera del tick (2026-11-30)
 
 **Problema:** `AnimationManager.LoopInternal` ejecutaba `GC.Collect()` cada 600 frames
@@ -184,6 +192,60 @@ debe dejar de emitir frames (`fps=0`; el blur no está congelado, simplemente no
 nuevo que pintar); al mover una ventana detrás debe actualizarse en ≤ 33 ms y volver a
 90–120 fps; arrastrar el form en Win10 debe seguir fluido. Si el primer frame tras mover
 algo detrás se notara, reducir `IdleBackdropIntervalMs` a 16 ms (60 Hz).
+
+### Tarea 13 — Blur nativo permanente en Win11 (2026-12-01)
+
+**Pedido:** la transición del híbrido v2 (blur nativo al arrastrar → blur custom al soltar)
+se ve fea. El usuario prefiere dejar el **backdrop blur nativo de Windows siempre**, y acepta
+quitar `BlurAmount` en Win11 porque el material nativo no permite ajustar la intensidad.
+
+**Cambio:** en `ModernFormManager`, `BackdropType.Blur` en Win11 llama a `EnableNativeBlur()`
+al aplicar los efectos y **se queda** en material nativo (marco DWM extendido +
+`ACCENT_ENABLE_BLURBEHIND`, sin Acrylic, sin tinte). Ya no se crea ni arranca
+`Direct2DBlurHelper` en ese camino: no hay captura, handoff ni repintado por frame, y por
+tanto no existe la transición que molestaba. El estado `HybridBackdropState` y sus métodos
+(`EnterHybridNativeMode`, `BeginHybridExit`, `CompleteHybridExit`) se eliminaron.
+
+**Alcance:**
+- `BlurAmount`, `BackdropPerformanceMode` y `FWF_BLUR_AMOUNT` solo afectan al blur custom de
+  Win10 o al fallback. En Win11 no cambian la intensidad nativa.
+- `FWF_HYBRID_NATIVE=0` sigue siendo el opt-out: vuelve al blur custom (Win11) para comparar.
+- Si `EnableNativeBlur()` falla, se limpian los atributos parciales y se arranca el blur custom.
+  La comprobación es real: HRESULT de `DwmExtendFrameIntoClientArea` y valor BOOL de
+  `SetWindowCompositionAttribute`; no basta con que no lance una excepción.
+- Al cambiar a `None`/`Acrylic`, `TransparentStyle` o `Dispose`, se llama a `DisableNativeBlur()`
+  para no dejar el accent/margen pegados. Acrylic y None no se tocaron.
+- `TargetForm.HandleCreated` queda siempre suscrito: si el HWND se recrea, el material nativo se
+  reaplica al handle nuevo. El doble buffer también se activa en el camino nativo.
+- La `BackgroundImage` y su `BackgroundImageLayout` se conservan durante toda la sesión de Blur
+  (nativa o custom) y se restauran al salir solo si el usuario no puso otra imagen mientras
+  tanto. En custom la captura ocurre antes de cada reemplazo del frame; si el usuario cambia
+  imagen y layout a mitad de sesión, se recapturan ambos. Al entrar en nativo se retira la
+  imagen para no tapar el vidrio y se libera/anula el `Direct2DBlurHelper` con `SafeDispose`
+  (también al reasignar `TargetForm`).
+  Limitación conocida: poner `BackgroundImage = null` a mitad de Blur no se distingue del null
+  que deja el propio motor, así que al salir puede reaparecer la imagen anterior.
+- Los controles adaptados recuperan su estado al salir: los ambientales con `ResetBackColor()`
+  vuelven a heredar del form y los que tenían color explícito lo recuperan (distinguido con
+  `TypeDescriptor`, porque `ShouldSerializeBackColor()` es protected).
+- El motor custom (`Direct2DBlurHelper`, captura reducida, idle capture) queda para Win10 y
+  fallback; su limpieza/eliminación definitiva queda para después de validar este cambio
+  (incluida la API `SetSuspended(true)`, que quedó sin llamadores). `Stop()` libera el
+  `CancellationTokenSource` del worker, que antes sobrevivía a cada instancia.
+- Harness: `ModernFormManager.IsNativeBlurActive` (solo lectura) permite distinguir el modo
+  nativo. En nativo los checks exigen el invariante `BackgroundImage == null` y
+  `_d2dBlurHelper == null` (si no, fallan en vez de dar por bueno un blur estático). El toggle
+  valida la transición nativo→Acrylic→nativo y omite como SKIP las métricas GPU que no aplican;
+  throttle valida `_inMoveLoop` en nativo y omite la cadencia custom; blur live se omite porque
+  DWM compone en vivo.
+
+**Verificación:** build 0/0 (varias veces durante el cambio). Revisión estática del subagente
+`revisor`: bloqueantes corregidos (harness, detección de fallo de DWM, recreación de handle,
+doble buffer). Pendiente la prueba visual del usuario: la ventana debe verse difuminada con el
+material de Windows estando quieta y en movimiento, sin salto de brillo al soltar;
+arrastrar/redimensionar debe seguir fluido; el borde Skia y los controles deben verse bien;
+cambiar a Acrylic/None debe limpiar el material nativo; mover entre monitores/DPI no debe
+romper el blur.
 
 ### Tarea 8 - DPI en caliente (fix commiteado y validado)
 

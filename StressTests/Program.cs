@@ -242,8 +242,9 @@ namespace FluentWinForms.StressTests
             var final = Snapshot("fin", cycles);
             sw.Stop();
 
-            // El blur debe seguir siendo LIVE: se comprueba que el
-            // BackgroundImage cambia al mover la ventana.
+            // El blur custom debe seguir siendo LIVE: se comprueba que el
+            // BackgroundImage cambia al mover la ventana. En Blur nativo de
+            // Win11 el check se omite (DWM compone en vivo).
             failures += RunLiveBlurCheck();
 
             // ---- Aserciones de memoria ----
@@ -498,8 +499,17 @@ namespace FluentWinForms.StressTests
             if (manager == null || method == null)
                 throw new InvalidOperationException("HandleDpiChange no disponible: DPI sin cubrir.");
 
-            // Con el diseñador en Blur, el backdrop DEBE existir antes del cambio.
-            if (form.BackgroundImage == null)
+            bool nativeBlur = manager is ModernFormManager nativeManager && nativeManager.IsNativeBlurActive;
+
+            // Con el diseñador en Blur, el backdrop DEBE existir antes del
+            // cambio: bitmap custom en Win10/fallback o material DWM en Win11.
+            // En nativo, una imagen o un helper custom taparían el vidrio.
+            if (nativeBlur)
+            {
+                if (!NativeBlurInvariantsOk((ModernFormManager)manager, form, out string beforeDetail))
+                    throw new InvalidOperationException($"Blur nativo con frame encima antes del DPI ({beforeDetail}).");
+            }
+            else if (form.BackgroundImage == null)
                 throw new InvalidOperationException("Sin BackgroundImage antes del DPI: cobertura nula.");
 
             method.Invoke(manager, new object[] { 120, 144 });
@@ -508,7 +518,15 @@ namespace FluentWinForms.StressTests
 
             if (form.IsDisposed)
                 throw new InvalidOperationException("El form quedó desposeído tras HandleDpiChange.");
-            if (form.BackgroundImage == null)
+            if (nativeBlur)
+            {
+                bool stillNative = manager is ModernFormManager dpiManager && dpiManager.IsNativeBlurActive;
+                if (!stillNative)
+                    throw new InvalidOperationException("El blur nativo no se reaplicó tras HandleDpiChange.");
+                if (!NativeBlurInvariantsOk((ModernFormManager)manager, form, out string afterDetail))
+                    throw new InvalidOperationException($"Blur nativo con frame encima tras el DPI ({afterDetail}).");
+            }
+            else if (form.BackgroundImage == null)
                 throw new InvalidOperationException("El backdrop desapareció tras HandleDpiChange.");
 
             form.Refresh();
@@ -2279,7 +2297,16 @@ namespace FluentWinForms.StressTests
                 mgr.BackdropType = FormBackdropType.Blur;
                 Pump(500);
                 bool blurBlack = form.BackColor.ToArgb() == Color.Black.ToArgb();
-                bool childOpaque = element.BackColor.ToArgb() == Color.Black.ToArgb();
+                bool nativeBlur = mgr.IsNativeBlurActive;
+                // En nativo el vidrio de DWM debe quedar sin imagen ni helper.
+                string nativeDetail = "n/a";
+                bool nativeInvariants = !nativeBlur ||
+                    NativeBlurInvariantsOk(mgr, form, out nativeDetail);
+                // En nativo el hijo debe seguir transparente para dejar ver el
+                // vidrio de DWM; en custom se vuelve opaco para evitar repintados.
+                bool childOpaque = nativeBlur
+                    ? element.BackColor.ToArgb() == Color.Transparent.ToArgb()
+                    : element.BackColor.ToArgb() == Color.Black.ToArgb();
 
                 mgr.BackdropType = FormBackdropType.None;
                 Pump(200);
@@ -2296,9 +2323,9 @@ namespace FluentWinForms.StressTests
                 mgr.AutoSetBlackBackground = false;
                 bool optOutRestored = form.BackColor.ToArgb() == Color.Teal.ToArgb();
 
-                bool ok = defaultAuto && blurBlack && childOpaque &&
+                bool ok = defaultAuto && blurBlack && childOpaque && nativeInvariants &&
                           noneRestored && childRestored && acrylicExpected && optOutRestored;
-                Console.WriteLine($"[assert] {(ok ? "OK" : "FALLO")} AutoBlack automático: default={defaultAuto}, Blur={blurBlack}, hijo_opaco={childOpaque}, None_restaura={noneRestored}/{childRestored}, Acrylic={acrylicExpected} (win11={win11}), opt-out={optOutRestored}");
+                Console.WriteLine($"[assert] {(ok ? "OK" : "FALLO")} AutoBlack automático: default={defaultAuto}, Blur={blurBlack}, hijo_ok={childOpaque} (nativo={nativeBlur}, {nativeDetail}), None_restaura={noneRestored}/{childRestored}, Acrylic={acrylicExpected} (win11={win11}), opt-out={optOutRestored}");
                 if (!ok) failures++;
 
                 mgr.BackdropType = FormBackdropType.None;
@@ -2420,7 +2447,11 @@ namespace FluentWinForms.StressTests
                                         ModernGlowOverlay.LastOverlayBounds.Height == form.ClientSize.Height;
                         bool screenOk = ModernGlowOverlay.LastOverlayScreen == form.PointToScreen(Point.Empty);
                         bool autoBlack = mgr.AutoSetBlackBackground;
+                        bool nativeBlur = mgr.IsNativeBlurActive;
                         bool backdrop = form.BackgroundImage != null;
+                        string nativeDetail = "n/a";
+                        bool nativeInvariants = !nativeBlur ||
+                            NativeBlurInvariantsOk(mgr, form, out nativeDetail);
 
                         // Positivo en Win11 22H2+: DWM backdrop 3 para Acrylic
                         // y 1 (none) para Blur. En builds anteriores el
@@ -2434,12 +2465,15 @@ namespace FluentWinForms.StressTests
                                      (dwmHr == 0 && (kind == "Acrylic" ? dwmBackdrop == 3 : dwmBackdrop == 1));
                         string dwmInfo = dwmSupported ? $"{dwmHr}/{dwmBackdrop}" : $"skip(build {WindowsVersionHelper.GetBuildNumber()})";
 
-                        // Blur usa bitmap CPU; Acrylic es DWM y no debe asignar
-                        // BackgroundImage (si lo hace, el test falla).
-                        bool kindOk = kind == "Blur" ? backdrop : !backdrop;
+                        // Blur: material nativo DWM en Win11 (sin imagen ni
+                        // helper encima) o bitmap CPU en Win10/fallback.
+                        // Acrylic no debe asignar BackgroundImage ni dejar nativo.
+                        bool kindOk = kind == "Blur"
+                            ? (nativeBlur ? nativeInvariants : backdrop)
+                            : (!nativeBlur && !backdrop);
                         bool ok = ready && attached && layeredOk && boundsOk && screenOk &&
                                   autoBlack && kindOk && dwmOk;
-                        Console.WriteLine($"[assert] {(ok ? "OK" : "FALLO")} overlay+{kind}: listo={ready}, adjunto={attached}, UpdateLayered={layeredOk}, bounds={ModernGlowOverlay.LastOverlayBounds} cliente={form.ClientSize}, screen={ModernGlowOverlay.LastOverlayScreen} esperado={form.PointToScreen(Point.Empty)}, AutoBlack={autoBlack}, BackgroundImage={backdrop}, DWM={dwmInfo}");
+                        Console.WriteLine($"[assert] {(ok ? "OK" : "FALLO")} overlay+{kind}: listo={ready}, adjunto={attached}, UpdateLayered={layeredOk}, bounds={ModernGlowOverlay.LastOverlayBounds} cliente={form.ClientSize}, screen={ModernGlowOverlay.LastOverlayScreen} esperado={form.PointToScreen(Point.Empty)}, AutoBlack={autoBlack}, Nativo={nativeBlur} ({nativeDetail}), BackgroundImage={backdrop}, DWM={dwmInfo}");
                         if (!ok) failures++;
 
                         form.Close();
@@ -2459,10 +2493,12 @@ namespace FluentWinForms.StressTests
         }
 
         /// <summary>
-        /// Toggle Blur→Acrylic→Blur en vivo: al desactivar el sink, los recursos
-        /// GPU del backdrop deben liberarse (Stop + SetBackdropSink(null) en
-        /// ModernFormManager) y al reactivar Blur el BackgroundImage debe
-        /// volver a producirse. Mide handles/Private para detectar retención.
+        /// Toggle Blur→Acrylic→Blur en vivo. En el camino custom: al desactivar
+        /// el sink se liberan los recursos GPU del backdrop (Stop +
+        /// SetBackdropSink(null)) y al reactivar Blur el BackgroundImage vuelve
+        /// a producirse (se miden handles/Private). En Blur nativo de Win11 no
+        /// hay helper/sink que medir: se valida la transición de estado y se
+        /// omite la parte de GPU como SKIP.
         /// </summary>
         private static int RunBackdropToggleCheck()
         {
@@ -2481,7 +2517,8 @@ namespace FluentWinForms.StressTests
                 using var mgr = new ModernFormManager { TargetForm = form };
                 mgr.BackdropType = (FormBackdropType)Enum.Parse(typeof(FormBackdropType), "Blur");
                 form.Show();
-                Pump(1500); // el worker crea el device D3D11 + superficies y emite
+                Pump(1500); // en custom: device D3D11 + superficies + primer frame
+                bool nativeStart = mgr.IsNativeBlurActive;
 
                 int h1; long p1;
                 using (var proc = Process.GetCurrentProcess())
@@ -2499,6 +2536,10 @@ namespace FluentWinForms.StressTests
                 GC.WaitForPendingFinalizers();
                 GC.Collect();
                 Pump(200);
+                bool nativeCleared = !mgr.IsNativeBlurActive;
+                // Acrylic no debe dejar el frame custom colgado en
+                // BackgroundImage: taparía el material de DWM al volver a Blur.
+                bool acrylicClean = form.BackgroundImage == null;
 
                 int h2; long p2;
                 using (var proc = Process.GetCurrentProcess())
@@ -2508,16 +2549,42 @@ namespace FluentWinForms.StressTests
                     p2 = proc.PrivateMemorySize64;
                 }
 
-                // Acrylic → Blur: el backdrop vuelve a producirse.
+                // Acrylic → Blur: el backdrop vuelve a producirse (bitmap
+                // custom o material nativo de DWM en Win11). En nativo, sin
+                // imagen estática ni helper custom sobre el vidrio.
                 mgr.BackdropType = (FormBackdropType)Enum.Parse(typeof(FormBackdropType), "Blur");
                 Pump(1200);
-                bool backdropBack = form.BackgroundImage != null;
+                bool nativeBack = mgr.IsNativeBlurActive;
+                string nativeDetail = "n/a";
+                bool backdropBack = nativeBack
+                    ? NativeBlurInvariantsOk(mgr, form, out nativeDetail)
+                    : form.BackgroundImage != null;
+
+                if (nativeStart)
+                {
+                    // No hay helper/sink ni device D3D11: las métricas de
+                    // handles/Private no demuestran nada. Se valida solo que la
+                    // alternancia de materiales deje el estado coherente.
+                    bool transitionOk = nativeCleared && acrylicClean && nativeBack && backdropBack;
+                    if (!transitionOk)
+                    {
+                        Console.WriteLine($"[assert] FALLO backdrop toggle nativo: nativo_limpiado={nativeCleared}, acrylic_limpio={acrylicClean}, nativo_de_vuelta={nativeBack}, invariantes={backdropBack}");
+                        failures++;
+                    }
+                    else
+                    {
+                        _skips++;
+                        Console.WriteLine("[assert] SKIP backdrop toggle GPU: Blur nativo de DWM (transición nativo→Acrylic→nativo validada; sin device/sink custom que medir)");
+                    }
+                    form.Close();
+                    return failures;
+                }
 
                 // La liberación se ve sobre todo en handles (el device D3D11
                 // abría ~60); Private puede no bajar por cachés del driver.
                 bool released = h2 <= h1 + 4 && p2 <= p1 + 2L * 1024 * 1024;
-                bool ok = released && backdropBack;
-                Console.WriteLine($"[assert] {(ok ? "OK" : "FALLO")} backdrop toggle Blur→Acrylic→Blur: handles {h1}->{h2}, Private {p1 / 1048576}->{p2 / 1048576} MB, BackgroundImage de vuelta={backdropBack}");
+                bool ok = released && nativeCleared && acrylicClean && backdropBack;
+                Console.WriteLine($"[assert] {(ok ? "OK" : "FALLO")} backdrop toggle Blur→Acrylic→Blur: handles {h1}->{h2}, Private {p1 / 1048576}->{p2 / 1048576} MB, nativo_limpiado={nativeCleared}, acrylic_limpio={acrylicClean}, nativo_de_vuelta={nativeBack} ({nativeDetail}), BackgroundImage de vuelta={backdropBack}");
                 if (!ok) failures++;
 
                 form.Close();
@@ -2531,9 +2598,9 @@ namespace FluentWinForms.StressTests
         }
 
         /// <summary>
-        /// Throttle de arrastre del backdrop: con Blur activo, WM_ENTERSIZEMOVE
-        /// baja BackdropIntervalMs a 33 (~30 fps) y WM_EXITSIZEMOVE lo restaura
-        /// al refresco del monitor tras el timer de 350 ms.
+        /// Cadencia de arrastre del backdrop custom: con Blur activo,
+        /// WM_ENTERSIZEMOVE/EXITSIZEMOVE mantienen el refresco del monitor y
+        /// solo gestionan `_inMoveLoop`; el watchdog limpia el bucle perdido.
         /// </summary>
         private static int RunBackdropThrottleCheck()
         {
@@ -2554,6 +2621,40 @@ namespace FluentWinForms.StressTests
                 form.Show();
                 Pump(1200);
 
+                var inLoopField = typeof(ModernFormManager).GetField("_inMoveLoop",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+                // En Win11 el Blur es material nativo de DWM: no hay helper ni
+                // cadencia custom que medir, pero sí se puede validar el estado
+                // del bucle modal con WM_ENTERSIZEMOVE/WM_EXITSIZEMOVE.
+                if (mgr.IsNativeBlurActive)
+                {
+                    if (!NativeBlurInvariantsOk(mgr, form, out string nativeDetail))
+                    {
+                        Console.WriteLine($"[assert] FALLO backdrop throttle: Blur nativo con frame/helper encima ({nativeDetail})");
+                        form.Close();
+                        return 1;
+                    }
+
+                    SendMessage(form.Handle, 0x0231, IntPtr.Zero, IntPtr.Zero); // WM_ENTERSIZEMOVE
+                    Pump(50);
+                    bool nativeInLoop = inLoopField != null && (bool)(inLoopField.GetValue(mgr) ?? false);
+                    SendMessage(form.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero); // WM_EXITSIZEMOVE
+                    Pump(50);
+                    bool nativeOutLoop = inLoopField != null && (bool)(inLoopField.GetValue(mgr) ?? false);
+                    if (!nativeInLoop || nativeOutLoop)
+                    {
+                        Console.WriteLine($"[assert] FALLO backdrop throttle nativo: _inMoveLoop ENTER={nativeInLoop}, EXIT={nativeOutLoop}");
+                        form.Close();
+                        return 1;
+                    }
+
+                    _skips++;
+                    Console.WriteLine("[assert] SKIP backdrop throttle GPU: Blur nativo de DWM (sin helper custom; _inMoveLoop ENTER/EXIT validado)");
+                    form.Close();
+                    return 0;
+                }
+
                 var helperField = typeof(ModernFormManager).GetField("_d2dBlurHelper",
                     System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
                 var helper = helperField?.GetValue(mgr) as Direct2DBlurHelper;
@@ -2566,34 +2667,32 @@ namespace FluentWinForms.StressTests
 
                 int normal = helper.BackdropIntervalMs;
                 SendMessage(form.Handle, 0x0231, IntPtr.Zero, IntPtr.Zero); // WM_ENTERSIZEMOVE
-                int throttled = helper.BackdropIntervalMs;
-                var inLoopField = typeof(ModernFormManager).GetField("_inMoveLoop",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                int moving = helper.BackdropIntervalMs;
                 bool inLoopDuring = inLoopField != null && (bool)(inLoopField.GetValue(mgr) ?? false);
                 SendMessage(form.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero); // WM_EXITSIZEMOVE
                 Pump(700); // timer de 350 ms + margen
                 int restored = helper.BackdropIntervalMs;
                 bool inLoopAfter = inLoopField != null && (bool)(inLoopField.GetValue(mgr) ?? false);
 
-                // Sin exigir normal != 33: a 30 Hz normal ES 33 y el throttle
-                // es un no-op válido (ENTER=33, EXIT=33).
-                bool ok = throttled == 33 && restored == normal && inLoopDuring && !inLoopAfter;
+                // Durante el arrastre ya no se baja a 33 ms: se sigue el
+                // refresco del monitor (8 ms a 120 Hz). Lo que se valida es que
+                // la cadencia no cambie y que el estado del bucle sea correcto.
+                bool ok = moving == normal && restored == normal && inLoopDuring && !inLoopAfter;
 
-                // Fallback watchdog: WM_MOVING sin ENTER/EXIT activa el throttle
-                // (33 ms) y el watchdog lo restaura a los 350 ms sin actividad,
-                // limpiando _inMoveLoop.
+                // Fallback watchdog: WM_MOVING sin ENTER/EXIT marca el bucle y
+                // el timer de 350 ms lo limpia sin tocar la cadencia del monitor.
                 SendMessage(form.Handle, 0x0216, IntPtr.Zero, IntPtr.Zero); // WM_MOVING
                 Pump(60);
                 SendMessage(form.Handle, 0x0216, IntPtr.Zero, IntPtr.Zero);
                 Pump(60);
-                int wdThrottled = helper.BackdropIntervalMs;
+                int wdMoving = helper.BackdropIntervalMs;
                 Pump(700);
                 int wdRestored = helper.BackdropIntervalMs;
                 bool wdInLoop = inLoopField != null && (bool)(inLoopField.GetValue(mgr) ?? false);
-                bool fallbackOk = wdThrottled == 33 && wdRestored == normal && !wdInLoop;
+                bool fallbackOk = wdMoving == normal && wdRestored == normal && !wdInLoop;
                 ok = ok && fallbackOk;
 
-                Console.WriteLine($"[assert] {(ok ? "OK" : "FALLO")} backdrop throttle arrastre: normal={normal}ms -> ENTER={throttled}ms (inLoop={inLoopDuring}) -> EXIT+700ms={restored}ms (inLoop={inLoopAfter}); fallback WM_MOVING: {wdThrottled}ms -> +700ms={wdRestored}ms (inLoop={wdInLoop})");
+                Console.WriteLine($"[assert] {(ok ? "OK" : "FALLO")} backdrop cadencia arrastre: normal={normal}ms -> ENTER={moving}ms (inLoop={inLoopDuring}) -> EXIT+700ms={restored}ms (inLoop={inLoopAfter}); fallback WM_MOVING: {wdMoving}ms -> +700ms={wdRestored}ms (inLoop={wdInLoop})");
                 if (!ok) failures++;
 
                 form.Close();
@@ -2801,6 +2900,27 @@ namespace FluentWinForms.StressTests
             => target.GetType().GetProperty(property)?.GetValue(target);
 
         /// <summary>
+        /// En Blur nativo no debe quedar el motor GPU custom creado: si
+        /// existe, hay frames viejos tapando el vidrio de DWM.
+        /// </summary>
+        private static bool HasCustomBlurHelper(ModernFormManager manager)
+            => typeof(ModernFormManager)
+                .GetField("_d2dBlurHelper", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?.GetValue(manager) != null;
+
+        /// <summary>
+        /// Invariantes del Blur nativo: el vidrio de DWM debe quedar libre, sin
+        /// `BackgroundImage` estática encima y sin motor GPU custom vivo.
+        /// </summary>
+        private static bool NativeBlurInvariantsOk(ModernFormManager manager, Form form, out string detail)
+        {
+            bool noImage = form.BackgroundImage == null;
+            bool noHelper = !HasCustomBlurHelper(manager);
+            detail = $"BackgroundImage_null={noImage}, helper_custom={!noHelper}";
+            return noImage && noHelper;
+        }
+
+        /// <summary>
         /// Comprueba que el backdrop del blur se actualiza en vivo: activa Blur,
         /// espera, mueve la ventana y verifica que el BackgroundImage cambió.
         /// </summary>
@@ -2827,6 +2947,23 @@ namespace FluentWinForms.StressTests
                 form.Activate();
                 form.BringToFront();
                 Pump(200);
+
+                // En Win11 el Blur nativo lo compone DWM en vivo: no hay
+                // BackgroundImage custom que comparar. Antes de omitir el
+                // check se exige que no haya imagen ni helper tapando el vidrio.
+                if (mgr is ModernFormManager nativeMgr && nativeMgr.IsNativeBlurActive)
+                {
+                    if (!NativeBlurInvariantsOk(nativeMgr, form, out string nativeDetail))
+                    {
+                        Console.WriteLine($"[assert] FALLO blur live: Blur nativo con frame/helper encima ({nativeDetail})");
+                        form.Close();
+                        return 1;
+                    }
+                    _skips++;
+                    Console.WriteLine("[assert] SKIP blur live: Blur nativo de DWM activo (composición en vivo, sin BackgroundImage custom)");
+                    form.Close();
+                    return 0;
+                }
 
                 var img1 = form.BackgroundImage;
                 if (img1 == null)

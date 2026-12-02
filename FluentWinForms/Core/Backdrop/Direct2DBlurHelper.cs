@@ -193,12 +193,14 @@ namespace FluentWinForms.Core
         {
             if (_running || _form.IsDisposed) return;
             _running = true;
-            _cts = new CancellationTokenSource();
+            var cts = new CancellationTokenSource();
+            _cts = cts;
+            CancellationToken token = cts.Token;
             ResetIdleCapture();
 
             SetWindowDisplayAffinity(_form.Handle, WDA_EXCLUDEFROMCAPTURE);
 
-            Thread renderThread = new Thread(() => RenderLoop(_cts.Token))
+            Thread renderThread = new Thread(() => RenderLoop(token))
             {
                 IsBackground = true,
                 Priority = ThreadPriority.BelowNormal,
@@ -237,7 +239,15 @@ namespace FluentWinForms.Core
         {
             if (!_running) return;
             _running = false;
-            _cts?.Cancel();
+
+            // Liberar el CTS al parar: antes se quedaba vivo hasta el final
+            // del proceso. El worker captura el token y su WaitHandle; tras
+            // Cancel/Dispose el WaitOne sale por el catch y termina el hilo.
+            CancellationTokenSource? cts = _cts;
+            _cts = null;
+            try { cts?.Cancel(); } catch { }
+            try { cts?.Dispose(); } catch { }
+
             try
             {
                 if (!_form.IsDisposed && _form.IsHandleCreated)
@@ -1118,6 +1128,10 @@ namespace FluentWinForms.Core
             if (_disposed) return;
             _disposed = true;
             Stop();
+
+            // Defensivo: si un Start falló a medias, no dejar el CTS.
+            try { _cts?.Dispose(); } catch { }
+            _cts = null;
 
             if (_boundsChangedHandler != null)
             {
