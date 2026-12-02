@@ -186,10 +186,8 @@ namespace FluentWinForms.Core
         private string? _lastMonitorDevice;
 
         private int _borderRadius = 12;
-        private bool _transparentStyle = false;
         private FormBackdropType _backdropType = FormBackdropType.None;
         private bool _autoSetBlackBackground = true;
-        private int _blurAmount = 20;
 
         // Fondo original del form: se restaura al salir de Blur/Acrylic para
         // no dejar el formulario negro cuando ya no hay backdrop.
@@ -230,7 +228,6 @@ namespace FluentWinForms.Core
         private int _blurApplyScheduled;
         private bool _backdropLogged;
         private bool _compositionDumped;
-        private bool _backdropCalibrated;
         private int _backdropFrames;
         private long _backdropFpsWindowStart;
 
@@ -244,6 +241,9 @@ namespace FluentWinForms.Core
             // Si este manager cambió el fondo del form, devolverlo antes de
             // soltarlo (reasignación o dispose del componente).
             try { RestoreOriginalFormBackground(); } catch { }
+            // El title bar se decidió con el fondo negro de Blur/Acrylic:
+            // recalcularlo con el fondo restaurado antes de desuscribirse.
+            ApplyTitleBarTheme();
 
             Managers.Remove(_targetForm);
             try
@@ -256,6 +256,7 @@ namespace FluentWinForms.Core
                 _targetForm.Paint -= TargetForm_Paint_Hybrid;
                 _targetForm.Paint -= TargetForm_PaintDesktopAcrylic;
                 _targetForm.DpiChanged -= TargetForm_DpiChanged;
+                _targetForm.BackColorChanged -= TargetForm_BackColorChanged;
 
                 // 🔥 INYECCIÓN: Limpieza de motor Blur
                 _targetForm.Activated -= TargetForm_Activated;
@@ -303,6 +304,7 @@ namespace FluentWinForms.Core
                     _targetForm.Resize += TargetForm_Resize;
                     _targetForm.Paint += TargetForm_Paint_Hybrid;
                     _targetForm.DpiChanged += TargetForm_DpiChanged;
+                    _targetForm.BackColorChanged += TargetForm_BackColorChanged;
 
                     // 🔥 INYECCIÓN: Conexión inteligente del motor Blur
                     _targetForm.Activated += TargetForm_Activated;
@@ -371,10 +373,6 @@ namespace FluentWinForms.Core
                 bool wasNone = _backdropType == FormBackdropType.None;
                 _backdropType = value;
                 bool isNone = _backdropType == FormBackdropType.None;
-                if (_backdropType != FormBackdropType.None)
-                {
-                    _transparentStyle = false;
-                }
 
                 if (_backdropType != FormBackdropType.Blur)
                 {
@@ -410,34 +408,6 @@ namespace FluentWinForms.Core
         }
 
         [Category("Modern Form - Visuals")]
-        [RefreshProperties(RefreshProperties.All)]
-        public bool TransparentStyle
-        {
-            get => _transparentStyle;
-            set
-            {
-                bool wasBlur = _backdropType == FormBackdropType.Blur;
-                _transparentStyle = value;
-                if (_transparentStyle) _backdropType = FormBackdropType.None;
-                if (wasBlur && _backdropType != FormBackdropType.Blur)
-                {
-                    _d2dBlurHelper?.Stop();
-                    _d2dBlurHelper?.SetBackdropSink(null);
-                    ClearBlurBackdrop();
-                }
-
-                UpdateFormBackground();
-
-                if (DesignMode)
-                {
-                    _targetForm?.Refresh();
-                    TypeDescriptor.Refresh(this);
-                }
-                else _targetForm?.Invalidate();
-            }
-        }
-
-        [Category("Modern Form - Visuals")]
         public int BorderRadius
         {
             get => _borderRadius;
@@ -462,28 +432,6 @@ namespace FluentWinForms.Core
             }
         }
 
-        [Category("Modern Form - Visuals")]
-        [Description("Intensidad del blur custom (GPU) en Win10 o fallback. En Win11 el blur es nativo de DWM y Windows fija la intensidad: este valor no lo cambia.")]
-        public int BlurAmount
-        {
-            get => _blurAmount;
-            set
-            {
-                _blurAmount = Math.Max(1, value);
-                if (_d2dBlurHelper != null)
-                {
-                    _d2dBlurHelper.BlurAmount = _blurAmount;
-                }
-
-                if (!DesignMode && _backdropType == FormBackdropType.Acrylic && !WindowsVersionHelper.IsWindows10OrGreater())
-                {
-                    SafeDispose(ref _desktopAcrylicCache);
-                    _targetForm?.Invalidate();
-                    _ = CaptureDesktopBackgroundAsync();
-                }
-            }
-        }
-
         /// <summary>
         /// Diagnóstico: el Blur actual usa el material nativo de DWM (Win11).
         /// En ese modo no hay BackgroundImage ni motor GPU custom.
@@ -492,43 +440,9 @@ namespace FluentWinForms.Core
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public bool IsNativeBlurActive => _nativeBlurActive;
 
-        [Category("Modern Form - Visuals")]
-        public bool UseModernRoundedCorners { get; set; } = true;
-
-        private bool _backdropPerformanceMode;
-        [Category("Modern Form - Blur")]
-        [DefaultValue(false)]
-        [Description("Modo rendimiento del blur custom (Win10/fallback): limita el backdrop a la cadencia calibrada. " +
-                     "En Win11 el blur es nativo de DWM y esta opción no lo afecta.")]
-        public bool BackdropPerformanceMode
-        {
-            get => _backdropPerformanceMode;
-            set
-            {
-                if (_backdropPerformanceMode == value) return;
-                _backdropPerformanceMode = value;
-                _backdropCalibrated = false;
-                if (value)
-                {
-                    // El modo rendimiento usa su propia cadencia calibrada:
-                    // cancela el throttle de arrastre (si estaba activo) para
-                    // que el Tick no dispare una calibración a mitad de arrastre.
-                    _moveThrottleActive = false;
-                    _moveThrottleWatchdog = false;
-                    _moveThrottleTimer?.Stop();
-                }
-                else if (!_moveThrottleActive)
-                {
-                    // Volver al refresco del monitor; si seguimos arrastrando,
-                    // OnMoveEnd restaurará al soltar.
-                    ApplyBackdropRefreshMode();
-                }
-            }
-        }
-
-        private System.Windows.Forms.Timer? _moveThrottleTimer;
-        private bool _moveThrottleActive;
-        private bool _moveThrottleWatchdog;
+        private System.Windows.Forms.Timer? _moveWatchdogTimer;
+        private bool _moveWatchdogActive;
+        private bool _moveWatchdogArmed;
         private bool _inMoveLoop;
 
         // Blur nativo de DWM en Win11: se aplica al entrar en BackdropType.Blur
@@ -553,45 +467,43 @@ namespace FluentWinForms.Core
 
             if (_nativeBlurActive ||
                 _backdropType != FormBackdropType.Blur ||
-                _d2dBlurHelper == null ||
-                _backdropPerformanceMode)
+                _d2dBlurHelper == null)
             {
-                _moveThrottleTimer?.Stop();
+                _moveWatchdogTimer?.Stop();
                 return;
             }
 
-            _moveThrottleActive = true;
-            _moveThrottleWatchdog = false;
+            _moveWatchdogActive = true;
+            _moveWatchdogArmed = false;
 
-            // Sin throttle al mover: la cadencia vuelve a ser la del monitor
+            // Sin límite extra al mover: la cadencia vuelve a ser la del monitor
             // (8 ms a 120 Hz). El límite real lo pone el repintado del form.
             ApplyBackdropRefreshMode();
-            _moveThrottleTimer?.Stop();
+            _moveWatchdogTimer?.Stop();
         }
 
         /// <summary>
-        /// Arrastre finalizado (WM_EXITSIZEMOVE): en el camino custom restaura
-        /// la cadencia del monitor 350 ms después de soltar. Con el blur nativo
-        /// de Win11 no hay cadencia que restaurar.
+        /// Arrastre finalizado (WM_EXITSIZEMOVE): en el camino custom reaplica
+        /// la cadencia del monitor y programa un repaso a los 350 ms. Con el
+        /// blur nativo de Win11 no hay cadencia que restaurar.
         /// </summary>
         private void OnMoveEnd()
         {
             _inMoveLoop = false;
-            _moveThrottleActive = false;
-            _moveThrottleWatchdog = false;
+            _moveWatchdogActive = false;
+            _moveWatchdogArmed = false;
 
             if (_nativeBlurActive ||
                 _backdropType != FormBackdropType.Blur ||
-                _d2dBlurHelper == null ||
-                _backdropPerformanceMode)
+                _d2dBlurHelper == null)
             {
-                _moveThrottleTimer?.Stop();
+                _moveWatchdogTimer?.Stop();
                 return;
             }
 
             ApplyBackdropRefreshMode();
-            EnsureMoveThrottleTimer();
-            _moveThrottleTimer!.Start();
+            EnsureMoveWatchdogTimer();
+            _moveWatchdogTimer!.Start();
         }
 
         /// <summary>
@@ -607,8 +519,8 @@ namespace FluentWinForms.Core
 
         /// <summary>
         /// Respaldo por si WM_ENTERSIZEMOVE se perdió: mensajes del bucle modal
-        /// de arrastre con el throttle aún inactivo lo activan igual, en modo
-        /// watchdog (el timer restaura a los 350 ms sin actividad de arrastre).
+        /// de arrastre sin watchdog activo lo activan igual (el timer cierra el
+        /// estado a los 350 ms sin actividad de arrastre).
         /// </summary>
         private void OnMoveActivity()
         {
@@ -616,8 +528,7 @@ namespace FluentWinForms.Core
 
             if (_nativeBlurActive ||
                 _backdropType != FormBackdropType.Blur ||
-                _d2dBlurHelper == null ||
-                _backdropPerformanceMode)
+                _d2dBlurHelper == null)
                 return;
 
             // El blur custom sigue activo durante el arrastre: si el form cruza
@@ -631,41 +542,41 @@ namespace FluentWinForms.Core
             if (!string.Equals(deviceName, _lastMonitorDevice, StringComparison.OrdinalIgnoreCase))
                 ApplyBackdropRefreshMode();
 
-            if (!_moveThrottleActive)
+            if (!_moveWatchdogActive)
             {
-                _moveThrottleActive = true;
-                _moveThrottleWatchdog = true;
+                _moveWatchdogActive = true;
+                _moveWatchdogArmed = true;
                 ApplyBackdropRefreshMode();
             }
 
             // Re-armar el watchdog en CADA mensaje del bucle (solo en modo
             // watchdog): el timer solo dispara cuando el arrastre se detiene
             // de verdad, aunque WM_EXITSIZEMOVE se haya perdido.
-            if (_moveThrottleWatchdog)
+            if (_moveWatchdogArmed)
             {
-                EnsureMoveThrottleTimer();
-                _moveThrottleTimer!.Stop();
-                _moveThrottleTimer.Start();
+                EnsureMoveWatchdogTimer();
+                _moveWatchdogTimer!.Stop();
+                _moveWatchdogTimer.Start();
             }
         }
 
-        private void EnsureMoveThrottleTimer()
+        private void EnsureMoveWatchdogTimer()
         {
-            if (_moveThrottleTimer != null) return;
-            _moveThrottleTimer = new System.Windows.Forms.Timer { Interval = 350 };
-            _moveThrottleTimer.Tick += OnMoveThrottleElapsed;
+            if (_moveWatchdogTimer != null) return;
+            _moveWatchdogTimer = new System.Windows.Forms.Timer { Interval = 350 };
+            _moveWatchdogTimer.Tick += OnMoveWatchdogElapsed;
         }
 
-        private void OnMoveThrottleElapsed(object? sender, EventArgs e)
+        private void OnMoveWatchdogElapsed(object? sender, EventArgs e)
         {
             // Tick obsoleto encolado justo antes de un nuevo ENTER: el arrastre
-            // sigue vivo, no restaurar (OnMoveEnd volverá a armar el timer).
-            if (_moveThrottleActive && !_moveThrottleWatchdog) return;
+            // sigue vivo, no cerrar el estado (OnMoveEnd volverá a programar el timer).
+            if (_moveWatchdogActive && !_moveWatchdogArmed) return;
 
-            bool wasWatchdog = _moveThrottleWatchdog;
-            _moveThrottleTimer?.Stop();
-            _moveThrottleActive = false;
-            _moveThrottleWatchdog = false;
+            bool wasWatchdog = _moveWatchdogArmed;
+            _moveWatchdogTimer?.Stop();
+            _moveWatchdogActive = false;
+            _moveWatchdogArmed = false;
             // Watchdog disparado = el arrastre terminó sin WM_EXITSIZEMOVE:
             // el bucle modal ya no está activo.
             if (wasWatchdog) _inMoveLoop = false;
@@ -673,19 +584,11 @@ namespace FluentWinForms.Core
         }
 
         /// <summary>
-        /// Aplica la cadencia del backdrop según el modo:
-        /// normal = refresco del monitor (vsync), rendimiento = cadencia medida.
+        /// Aplica la cadencia del backdrop al refresco del monitor (vsync).
         /// </summary>
         private void ApplyBackdropRefreshMode()
         {
             if (_nativeBlurActive || _d2dBlurHelper == null) return;
-
-            if (_backdropPerformanceMode)
-            {
-                // Se recalcula en el próximo frame con el coste real medido.
-                _backdropCalibrated = false;
-                return;
-            }
 
             IntPtr hwnd = _targetForm != null && !_targetForm.IsDisposed && _targetForm.IsHandleCreated
                 ? _targetForm.Handle
@@ -734,9 +637,6 @@ namespace FluentWinForms.Core
             if (pending != null)
                 _d2dBlurHelper?.ReleaseBackdropBuffer(pending.Pixels);
         }
-
-        [Category("Modern Form - Visuals")]
-        public bool ForceDarkModeTitleBar { get; set; } = false;
 
         // 🔥 INYECCIÓN: Lógica de energía (Aceleración GPU)
         private void TargetForm_Activated(object? sender, EventArgs e)
@@ -939,18 +839,38 @@ namespace FluentWinForms.Core
             {
                 _targetForm.TransparencyKey = Color.Empty;
                 _targetForm.BackColor = Color.Black;
-                return;
             }
-
-            if (_transparentStyle)
+            else
             {
-                _targetForm.BackColor = Color.Fuchsia;
-                _targetForm.TransparencyKey = Color.Fuchsia;
-                return;
+                // None/Acrylic sin base negra: devolver el fondo de diseño.
+                RestoreOriginalFormBackground();
             }
 
-            // None/Acrylic sin base negra: devolver el fondo de diseño.
-            RestoreOriginalFormBackground();
+            ApplyTitleBarTheme();
+        }
+
+        /// <summary>
+        /// Title bar automático: oscuro cuando el fondo efectivo del form es
+        /// oscuro (p. ej. el negro de Blur) y claro en caso contrario.
+        /// </summary>
+        private void ApplyTitleBarTheme()
+        {
+            Form? form = _targetForm;
+            if (form == null || form.IsDisposed || DesignMode || !form.IsHandleCreated) return;
+
+            try
+            {
+                int dark = form.BackColor.GetBrightness() < 0.5f ? 1 : 0;
+                NativeMethods.DwmSetWindowAttribute(
+                    form.Handle, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    ref dark, Marshal.SizeOf(typeof(int)));
+            }
+            catch { }
+        }
+
+        private void TargetForm_BackColorChanged(object? sender, EventArgs e)
+        {
+            ApplyTitleBarTheme();
         }
 
         private void RestoreOriginalFormBackground()
@@ -1003,9 +923,36 @@ namespace FluentWinForms.Core
             }
             ApplyCustomRegion();
         }
+        /// <summary>
+        /// Preferencia de esquinas de DWM en Win11. En Blur/Acrylic no hay
+        /// región GDI y manda DWM; en None la región ya dibuja el radio, así
+        /// que DWM queda recto para no redondear dos veces. BorderRadius = 0
+        /// siempre pide esquinas rectas.
+        /// </summary>
+        private void ApplyDwmCornerPreference()
+        {
+            Form? form = _targetForm;
+            if (form == null || DesignMode || !form.IsHandleCreated ||
+                !WindowsVersionHelper.IsWindows11OrGreater())
+                return;
+
+            try
+            {
+                int cornerPref = (_borderRadius > 0 && _backdropType != FormBackdropType.None)
+                    ? NativeMethods.DWMWCP_ROUND
+                    : NativeMethods.DWMWCP_DONOTROUND;
+                NativeMethods.DwmSetWindowAttribute(
+                    form.Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE,
+                    ref cornerPref, Marshal.SizeOf(typeof(int)));
+            }
+            catch { }
+        }
+
         private void ApplyCustomRegion()
         {
             if (_targetForm == null || DesignMode) return;
+
+            ApplyDwmCornerPreference();
 
             // 🔥 CORRECCIÓN CLAVE: Blur ahora se incluye para limpiar su Región en Win11 = Esquinas Perfectas.
             if ((_backdropType == FormBackdropType.Acrylic || _backdropType == FormBackdropType.Blur) && WindowsVersionHelper.IsWindows11OrGreater())
@@ -1089,11 +1036,8 @@ namespace FluentWinForms.Core
                     return false;
                 }
 
-                // Preferencia cosmética: si el build no la soporta, no invalida
-                // el blur nativo.
-                int cornerPref = (_borderRadius > 0 || UseModernRoundedCorners) ? NativeMethods.DWMWCP_ROUND : NativeMethods.DWMWCP_DONOTROUND;
-                NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, Marshal.SizeOf(typeof(int)));
-                _targetForm.Region = null;
+                // Preferencia cosmética: la aplica ApplyCustomRegion() al
+                // entrar en el camino nativo.
                 return true;
             }
             catch (Exception ex)
@@ -1124,8 +1068,6 @@ namespace FluentWinForms.Core
 
                     int noneVal = 1; // DWMSBT_NONE
                     NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DWMWA_SYSTEMBACKDROP_TYPE, ref noneVal, Marshal.SizeOf(typeof(int)));
-                    int cornerPref = (_borderRadius > 0 || UseModernRoundedCorners) ? NativeMethods.DWMWCP_ROUND : NativeMethods.DWMWCP_DONOTROUND;
-                    NativeMethods.DwmSetWindowAttribute(form.Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, Marshal.SizeOf(typeof(int)));
                 }
             }
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"DisableNativeBlur: {ex.Message}"); }
@@ -1309,8 +1251,6 @@ namespace FluentWinForms.Core
                     {
                         int noneVal = 1;
                         NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_SYSTEMBACKDROP_TYPE, ref noneVal, Marshal.SizeOf(typeof(int)));
-                        int cornerPref = (_borderRadius == 0 && UseModernRoundedCorners) ? NativeMethods.DWMWCP_ROUND : NativeMethods.DWMWCP_DONOTROUND;
-                        NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, Marshal.SizeOf(typeof(int)));
                     }
                     catch { }
                 }
@@ -1326,16 +1266,12 @@ namespace FluentWinForms.Core
                 {
                     try
                     {
-                        int trueVal = ForceDarkModeTitleBar ? 1 : 0;
-                        NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, ref trueVal, Marshal.SizeOf(typeof(int)));
                         NativeMethods.MARGINS margins = new NativeMethods.MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
                         NativeMethods.DwmExtendFrameIntoClientArea(_targetForm.Handle, ref margins);
                         EnableAcrylic();
                         int backdropValue = 3;
                         NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_SYSTEMBACKDROP_TYPE, ref backdropValue, Marshal.SizeOf(typeof(int)));
-                        int cornerPref = NativeMethods.DWMWCP_ROUND;
-                        NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, Marshal.SizeOf(typeof(int)));
-                        _targetForm.Region = null;
+                        ApplyCustomRegion();
                     }
                     catch { }
                 }
@@ -1367,9 +1303,9 @@ namespace FluentWinForms.Core
                     if (!_nativeBlurActive)
                     {
                         _nativeBlurActive = true;
-                        _moveThrottleActive = false;
-                        _moveThrottleWatchdog = false;
-                        _moveThrottleTimer?.Stop();
+                        _moveWatchdogActive = false;
+                        _moveWatchdogArmed = false;
+                        _moveWatchdogTimer?.Stop();
 
                         _d2dBlurHelper?.Stop();
                         _d2dBlurHelper?.SetBackdropSink(null);
@@ -1415,9 +1351,6 @@ namespace FluentWinForms.Core
                         {
                             int noneVal = 1;
                             NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_SYSTEMBACKDROP_TYPE, ref noneVal, Marshal.SizeOf(typeof(int)));
-
-                            int cornerPref = (_borderRadius > 0 || UseModernRoundedCorners) ? NativeMethods.DWMWCP_ROUND : NativeMethods.DWMWCP_DONOTROUND;
-                            NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, Marshal.SizeOf(typeof(int)));
                         }
                         catch { }
                     }
@@ -1432,14 +1365,12 @@ namespace FluentWinForms.Core
                     AdaptNativeControlsToBackdrop(_targetForm, _targetForm.BackColor);
 
                     _d2dBlurHelper.SetBackdropSink(OnBlurBackdrop);
-                    _d2dBlurHelper.BlurAmount = _blurAmount;
                     ApplyBackdropRefreshMode();
                     _d2dBlurHelper.SetSuspended(false);
 
                     // Diagnóstico: permite probar intensidades sin editar el diseñador.
                     if (int.TryParse(Environment.GetEnvironmentVariable("FWF_BLUR_AMOUNT"), out int dbgAmount) && dbgAmount > 0)
                     {
-                        _blurAmount = dbgAmount;
                         _d2dBlurHelper.BlurAmount = dbgAmount;
                     }
 
@@ -1497,9 +1428,8 @@ namespace FluentWinForms.Core
 
         /// <summary>
         /// Cambio de DPI en caliente (WM_DPICHANGED). El borde, el overlay y el
-        /// backdrop viven en píxeles físicos: se invalidan sus cachés y se
-        /// re-aplican los efectos. La calibración de cadencia también se rehace
-        /// porque el coste de repintado depende de la escala.
+        /// backdrop viven en píxeles físicos: se invalidan sus cachés, se
+        /// re-aplican los efectos y se refresca la cadencia con el monitor actual.
         /// </summary>
         private void TargetForm_DpiChanged(object? sender, DpiChangedEventArgs e)
             => HandleDpiChange(e.DeviceDpiOld, e.DeviceDpiNew);
@@ -1516,7 +1446,6 @@ namespace FluentWinForms.Core
                 _lastRadius = -1;
                 _lastScale = 0f;
                 _overlayBitmapPushed = false;
-                _backdropCalibrated = false;
 
                 _d2dBlurHelper?.NotifyDpiChanged();
                 ApplyModernEffects();
@@ -1769,10 +1698,6 @@ namespace FluentWinForms.Core
                 // de hambre: el backdrop quedaba congelado hasta mover).
                 form.Update();
 
-                // Primera vez: ajustar la cadencia de producción al coste real
-                // de repintado de esta máquina (evita saturar el hilo UI).
-                if (!_backdropCalibrated) CalibrateBackdropInterval(form);
-
                 // Diagnóstico de cadencia: frames de backdrop por segundo.
                 if (Environment.GetEnvironmentVariable("FWF_DUMP_BACKDROP") == "1")
                 {
@@ -1842,7 +1767,6 @@ namespace FluentWinForms.Core
             if (restoreBackground)
                 RestoreUserBackgroundImage();
             _backdropLogged = false;
-            _backdropCalibrated = false;
             _compositionDumped = false;
         }
 
@@ -1993,57 +1917,6 @@ namespace FluentWinForms.Core
         }
 
         /// <summary>
-        /// Calibra la cadencia del backdrop con el coste REAL de repintar la
-        /// ventana en esta máquina. Repintar más rápido de lo que da el hilo UI
-        /// solo produce lag: el intervalo se fija en ~2x el coste medido, con
-        /// suelo de 50 ms y techo de 250 ms.
-        /// </summary>
-        private void CalibrateBackdropInterval(Form form)
-        {
-            if (_backdropCalibrated) return;
-            // No calibrar a mitad de un arrastre: los 4 form.Update() de la
-            // medición harían un hitch justo mientras el usuario mueve la
-            // ventana. Se difiere al siguiente frame (o al soltar).
-            if (_inMoveLoop) return;
-            _backdropCalibrated = true;
-
-            try
-            {
-                // Modo normal (por defecto): el backdrop sigue el refresco del
-                // monitor, así el movimiento se ve continuo y no como capturas.
-                if (!_backdropPerformanceMode)
-                {
-                    ApplyBackdropRefreshMode();
-                    return;
-                }
-
-                int best = int.MaxValue;
-                for (int i = 0; i < 4; i++)
-                {
-                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    form.Invalidate(true);
-                    form.Update();
-                    int ms = (int)((System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000L / System.Diagnostics.Stopwatch.Frequency);
-                    if (ms < best) best = ms;
-                }
-
-                int interval = Math.Clamp(best * 2, 50, 250);
-                if (_d2dBlurHelper != null) _d2dBlurHelper.BackdropIntervalMs = interval;
-
-                if (Environment.GetEnvironmentVariable("FWF_DUMP_BACKDROP") == "1")
-                {
-                    System.IO.File.AppendAllText(
-                        System.IO.Path.Combine(System.IO.Path.GetTempPath(), "fwf-backdrop-log.txt"),
-                        $"  calibracion: paint={best}ms -> intervalo backdrop={interval}ms{Environment.NewLine}");
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"CalibrateBackdropInterval: {ex.Message}");
-            }
-        }
-
-        /// <summary>
         /// El fondo completo de la ventana se repinta cuando llega un backdrop
         /// nuevo. Sin buffer doble eso produce flicker. `Control.DoubleBuffered`
         /// es protegido, así que lo activamos por reflexión y solo para el form
@@ -2103,11 +1976,11 @@ namespace FluentWinForms.Core
                     _overlayWindow = null;
                 }
 
-                if (_moveThrottleTimer != null)
+                if (_moveWatchdogTimer != null)
                 {
-                    _moveThrottleTimer.Stop();
-                    _moveThrottleTimer.Dispose();
-                    _moveThrottleTimer = null;
+                    _moveWatchdogTimer.Stop();
+                    _moveWatchdogTimer.Dispose();
+                    _moveWatchdogTimer = null;
                 }
 
                 GC.SuppressFinalize(this);
@@ -2135,10 +2008,10 @@ namespace FluentWinForms.Core
 
             protected override void WndProc(ref Message m)
             {
-                // Durante el movimiento/redimensionado, el blur GPU alcanza el
-                // refresco del monitor (8 ms a 120 Hz) y cada frame repinta el
-                // form entero en el hilo UI: se baja la cadencia del backdrop
-                // mientras dura el arrastre y se restaura al soltar.
+                // Durante el movimiento/redimensionado, el blur custom sigue el
+                // refresco del monitor; el hook solo detecta el bucle modal para
+                // pausar la captura en reposo y reajustar la cadencia si el
+                // arrastre cruza a otro monitor.
                 if (m.Msg == WM_ENTERSIZEMOVE) _manager.OnMoveBegin();
                 else if (m.Msg == WM_EXITSIZEMOVE) _manager.OnMoveEnd();
                 else if (m.Msg == WM_MOVING || m.Msg == WM_SIZING) _manager.OnMoveActivity();

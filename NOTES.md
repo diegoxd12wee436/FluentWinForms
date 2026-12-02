@@ -7,16 +7,18 @@
 
 ## ESTADO ACTUAL (2026-12-02)
 
-- **Rama:** `feature/estabilizacion`; `origin` en `40fe900` y 5 commits locales
-  (`c2125c6`, `ce99224`, `3d69e0e`, `c098424` y este commit de Blur nativo). `main` intacta
-  (`ae1f469`). Push pendiente: el entorno denegó `git push`; el usuario debe ejecutarlo.
+- **Rama:** `feature/estabilizacion`; `origin` en `40fe900` y 6 commits locales
+  (`c2125c6`, `ce99224`, `3d69e0e`, `c098424`, `ddf3a3e` y este commit de limpieza).
+  `main` intacta (`ae1f469`). Push pendiente: el entorno denegó `git push`; el usuario debe
+  ejecutarlo.
 - **Híbrido de Blur v2 validado por el usuario (2026-11-30):** en Win11, arrastre/resize usan
   blur nativo de DWM (`ACCENT_ENABLE_BLURBEHIND`, sin Acrylic); en reposo vuelve el blur GPU
   custom. `FWF_HYBRID_NATIVE=0` lo desactiva. Detalle en Tarea 9.
-- **Cambio en curso (2026-12-01):** el usuario pidió dejar `Blur` con el material nativo de
-  Windows **siempre** porque la transición nativo→custom se veía fea; `BlurAmount` deja de
-  aplicar en Win11 (el material nativo no expone intensidad). Detalle en Tarea 13. Pendiente
-  de validación visual del usuario.
+- **Cambio en curso (2026-12-02):** limpieza de la API de `ModernFormManager`. `BlurAmount`
+  deja de existir; el blur nativo de Win11 no expone intensidad y el custom conserva su valor
+  interno. También se retiraron de la vista `BackdropPerformanceMode`,
+  `UseModernRoundedCorners`, `ForceDarkModeTitleBar` y `TransparentStyle`, reemplazadas por
+  comportamiento automático. Detalle en Tarea 14. Pendiente de validación visual del usuario.
 - **Ronda 2026-11-30 (commits `c2125c6`, `ce99224`, `3d69e0e`):** GC no bloqueante fuera del
   tick (Tarea 10), refresco del monitor donde está la ventana (Tarea 11) y captura del backdrop
   a ~30 Hz cuando el escritorio está quieto (Tarea 12). Build 0/0 en cada commit. Harness
@@ -183,7 +185,8 @@ El blur y el repintado ya se saltaban por firma, pero la captura seguía costand
 intervalo de captura a `IdleBackdropIntervalMs` (33 ms, ~30 Hz). El render loop sigue
 despertando al refresco del monitor, así que al cambiar la escena la siguiente captura
 (en ≤ 33 ms) vuelve al refresco pleno. `ResetIdleCapture()` reinicia la ventana en
-arrastre/resize/DPI/cambio de monitor/`RequestRender`/`BlurAmount`; en Win10
+arrastre/resize/DPI/cambio de monitor/`RequestRender` (y entonces `BlurAmount`, hoy
+eliminado); en Win10
 `OnMoveActivity` lo resetea en cada mensaje del bucle para no limitar el arrastre. El
 camino nativo del híbrido no cambia (suspende la captura).
 
@@ -207,13 +210,13 @@ tanto no existe la transición que molestaba. El estado `HybridBackdropState` y 
 (`EnterHybridNativeMode`, `BeginHybridExit`, `CompleteHybridExit`) se eliminaron.
 
 **Alcance:**
-- `BlurAmount`, `BackdropPerformanceMode` y `FWF_BLUR_AMOUNT` solo afectan al blur custom de
-  Win10 o al fallback. En Win11 no cambian la intensidad nativa.
+- `FWF_BLUR_AMOUNT` sigue siendo el override de diagnóstico del blur custom (Win10/fallback).
+  En Win11 no cambia la intensidad nativa.
 - `FWF_HYBRID_NATIVE=0` sigue siendo el opt-out: vuelve al blur custom (Win11) para comparar.
 - Si `EnableNativeBlur()` falla, se limpian los atributos parciales y se arranca el blur custom.
   La comprobación es real: HRESULT de `DwmExtendFrameIntoClientArea` y valor BOOL de
   `SetWindowCompositionAttribute`; no basta con que no lance una excepción.
-- Al cambiar a `None`/`Acrylic`, `TransparentStyle` o `Dispose`, se llama a `DisableNativeBlur()`
+- Al cambiar a `None`/`Acrylic` o `Dispose`, se llama a `DisableNativeBlur()`
   para no dejar el accent/margen pegados. Acrylic y None no se tocaron.
 - `TargetForm.HandleCreated` queda siempre suscrito: si el HWND se recrea, el material nativo se
   reaplica al handle nuevo. El doble buffer también se activa en el camino nativo.
@@ -247,6 +250,41 @@ arrastrar/redimensionar debe seguir fluido; el borde Skia y los controles deben 
 cambiar a Acrylic/None debe limpiar el material nativo; mover entre monitores/DPI no debe
 romper el blur.
 
+### Tarea 14 — Limpieza de la API de ModernFormManager (2026-12-02)
+
+**Pedido:** `BlurAmount` ya no cambiaba el blur en Win11 (el material nativo no expone
+intensidad) y varias propiedades públicas solo aplicaban al blur custom, se solapaban con
+otras o dependían de estados internos. Quitarlas de la vista y automatizar lo que sí hacían.
+
+**API eliminada:** `BlurAmount`, `BackdropPerformanceMode`, `UseModernRoundedCorners`,
+`ForceDarkModeTitleBar` y `TransparentStyle`.
+
+**Reemplazos automáticos:**
+- **Intensidad:** el motor custom conserva su valor interno por defecto (`20f`).
+  `FWF_BLUR_AMOUNT` queda solo como override de diagnóstico del camino custom; en Win11 no
+  aplica. `ModernGlassPanel.BlurAmount` es independiente y no se tocó.
+- **Rendimiento:** la cadencia del backdrop sigue el refresco del monitor y los estados de
+  foco/minimizado. Se eliminó la calibración por coste del antiguo modo rendimiento.
+- **Esquinas:** en Blur/Acrylic manda DWM (`DWMWCP_ROUND` si `BorderRadius > 0`);
+  en None la región GDI dibuja el radio y DWM queda en `DWMWCP_DONOTROUND` para no
+  redondear dos veces. `BorderRadius == 0` deja la ventana recta en todos los backdrops.
+- **Title bar:** `ApplyTitleBarTheme()` aplica `DWMWA_USE_IMMERSIVE_DARK_MODE` según la
+  luminancia (`GetBrightness() < 0.5`) del `BackColor` efectivo, después de
+  `UpdateFormBackground()` (que es quien fija el negro de Blur).
+- **Transparencia:** se usan las propiedades nativas `Form.BackColor` +
+  `Form.TransparencyKey`. `UpdateFormBackground` captura y restaura ambas al entrar/salir de
+  Blur/Acrylic; ya no hay una propiedad que mute `BackdropType` por detrás.
+
+**Archivos:** `ModernFormManager.cs` (API y lógica), `Form1.Designer.cs` (asignaciones
+eliminadas) y `StressTests/Program.cs` (dejó de setear las propiedades borradas). El
+`BackdropType = Blur` del diseñador es un cambio local previo a esta limpieza (HEAD tenía
+`None`) que se conserva para la validación visual del blur nativo.
+
+**Verificación:** build 0/0; `revisor` **APROBADO** (2 pases: se corrigieron el title bar al
+desuscribir y las esquinas en caliente). Pendiente validación visual del usuario: blur nativo
+permanente, esquinas según `BorderRadius`, title bar oscuro/claro automático y limpieza
+Blur→Acrylic→None.
+
 ### Tarea 8 - DPI en caliente (fix commiteado y validado)
 
 **Síntoma del usuario:** al pasar 125→100 los controles se recortan; a 150 el texto queda
@@ -267,8 +305,8 @@ conservaba los píxeles de diseño; el botón interno no seguía al HWND. Ademá
 **Rendimiento:** `DpiTrace` quedó **apagado por defecto** (`FWF_DIAG_LOG=1` para activarlo).
 Antes escribía al Escritorio y construía un `StackTrace` en **cada `SetBoundsCore`** (hot path
 de hover/animación); era un stutter real. Posteriormente se retiró por completo en la limpieza
-final. `AutoSetBlackBackground` y `BlurAmount` siguen funcionales (el segundo ajusta el blur,
-hoy GPU).
+final. `AutoSetBlackBackground` sigue funcional; `BlurAmount` se eliminó en la limpieza de
+2026-12-02.
 
 ### Tarea 7e — Overlay Skia: activo por defecto (`0bbfe79`)
 
@@ -506,7 +544,8 @@ active al usar `.Glow(...)` sin escribir `ModernGlowOverlay.Enabled = true;`.
   (asignar `TargetForm` antes que `BackColor` hacía que en `None` se viera el color por
   defecto, blanco). Los restaura al volver a `None` (o Acrylic sin base negra). Antes, cambiar
   de Blur a None dejaba el form negro. `Blur` sigue forzando negro; `Acrylic` en Win11 también,
-  salvo opt-out. `TransparentStyle` ahora detiene el blur y restaura los controles.
+  salvo opt-out. En esa ronda, `TransparentStyle` detenía el blur y restauraba los controles
+  (la propiedad se eliminó el 2026-12-02).
 - **Overlay automático (`ModernGlowOverlay`):** `Enabled` pasa a `true` por defecto. Solo se
   adjunta a un padre que tenga un control con glow/sombra visible (`HasGlow`); un form con
   controles modernos sin glow no paga la capa. Si el glow se configura después de estar
@@ -522,10 +561,10 @@ active al usar `.Glow(...)` sin escribir `ModernGlowOverlay.Enabled = true;`.
 ### Blur GPU (Direct2D GaussianBlur) - implementado
 
 **Decisión del usuario:** `BackdropType.Blur` pasa a GPU con el efecto `ID2D1Effect`
-GaussianBlur de Direct2D (ajustable con `BlurAmount`); Acrylic no se toca; CPU (`StackBlurUltra`)
-solo como fallback si el dispositivo D3D/D2D falla. Modo normal = refresco del monitor
-(`1000/hz`); `BackdropPerformanceMode` usa la cadencia calibrada. Objetivo: menos CPU y menos
-RAM (downsample adaptativo 2–4×).
+GaussianBlur de Direct2D (entonces ajustable con `BlurAmount`, hoy eliminado); Acrylic no se
+toca; CPU (`StackBlurUltra`) solo como fallback si el dispositivo D3D/D2D falla. Modo normal =
+refresco del monitor (`1000/hz`); `BackdropPerformanceMode` (también eliminado después) usaba
+la cadencia calibrada. Objetivo: menos CPU y menos RAM (downsample adaptativo 2–4×).
 
 - **Checkpoint de retorno:** `4c881da` (docs del plan); estado previo del motor en `a56ddf9`.
 - **Diseño final en `Direct2DBlurHelper`:** en el camino del backdrop, tras el downscale GDI,

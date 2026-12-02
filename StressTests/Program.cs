@@ -411,8 +411,6 @@ namespace FluentWinForms.StressTests
 
                 Set(manager, "BorderRadius", index % 100 == 0 ? 9999 : 0);
                 Set(manager, "BorderThickness", index % 100 == 0 ? 100f : 0f);
-                Set(manager, "BlurAmount", index % 100 == 0 ? 40 : 1);
-                Set(manager, "BackdropPerformanceMode", index % 100 != 0);
 
                 // Verificación: el manager puede clampear los valores. Se leen
                 // de vuelta y se registra la diferencia (no es un fallo del test).
@@ -420,7 +418,7 @@ namespace FluentWinForms.StressTests
                 {
                     Console.WriteLine(
                         $"[info] extremos: radius={Read(manager, "BorderRadius")} " +
-                        $"border={Read(manager, "BorderThickness")} blur={Read(manager, "BlurAmount")}");
+                        $"border={Read(manager, "BorderThickness")}");
                 }
 
                 form.Opacity = 0;
