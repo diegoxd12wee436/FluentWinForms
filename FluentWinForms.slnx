@@ -1,4 +1,3 @@
 <Solution>
   <Project Path="FluentWinForms/FluentWinForms.csproj" />
-  <Project Path="StressTests/StressTests.csproj" />
 </Solution>
