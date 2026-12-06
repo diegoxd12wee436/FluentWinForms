@@ -8,14 +8,19 @@
 |---|---|
 | Rama de trabajo | `feature/estabilizacion` |
 | `main` | **intacta** (`ae1f469`, no se toca) |
-| Última verificación | **2026-11-19** |
-| Commits | A+B `42fc8be`, handler `d67f15c`, ripple `7854f7f`; 2/4/5 `2dc1746`; docs `4a8f9d1`; Skia rápido `d8d650d`; harness/slnx `b3150cb`. Sin push. |
+| Última verificación | **2026-12-02** (build 0/0; prueba visual pendiente) |
+| Commits | Híbrido v2 `0531812`; GC `c2125c6`; monitor `ce99224`; reposo `3d69e0e`; docs `c098424`; Blur nativo `ddf3a3e`; limpieza de API (este commit). `origin` en `40fe900`: **6 commits sin push** (el entorno denegó `git push`). |
 | Último build | **0 errores, 0 warnings** |
-| Entorno detectado | `DeviceDpi=120` (125%), `PerMonitorV2`, pantalla 1536×864 |
+| Entorno detectado | `PerMonitorV2`; monitor 1920×1080 @ **120 Hz** (medido con `EnumDisplaySettings`) |
 
-> **Estado actual:** ver `NOTES.md` → "ESTADO ACTUAL (2026-11-19)". 2/4/5 y la ronda Skia
-> rápida (translate/escala/badge/ripple/hit-test) aprobadas y commiteadas; harness/slnx
-> commiteado. Glow CSS en capa GDI+ revertido; decisión **Skia-only**; overlay Skia pendiente.
+> **Estado actual:** ver `NOTES.md` → "ESTADO ACTUAL (2026-12-02)". Híbrido de blur v2
+> validado por el usuario; ronda 2026-11-30 con GC no bloqueante, refresco del monitor donde
+> está la ventana y captura del backdrop a ~30 Hz en reposo. Build 0/0; harness pendiente de
+> re-ejecutar tras esta ronda. **2026-12-01:** el Blur de Win11 pasa a blur nativo de DWM
+> permanente (sin transición al custom). **2026-12-02:** limpieza de la API de
+> `ModernFormManager`: `BlurAmount`, `BackdropPerformanceMode`, `UseModernRoundedCorners`,
+> `ForceDarkModeTitleBar` y `TransparentStyle` se eliminan y su comportamiento pasa a ser
+> automático. Pendiente de validación visual.
 
 ---
 
@@ -53,7 +58,7 @@ El formulario expone el blur como su `BackgroundImage`. Como `InvokePaintBackgro
 |---|---|
 | `Core/Direct2DBlurHelper.cs` | Productor de backdrop en CPU: `StretchBlt` a resolución reducida con `HALFTONE`, `StackBlurUltra.BlurInPlace`, tinte blanco ~5%, `EmitFullSizeBackdrop` (sube a tamaño real con `StretchBlt` HALFTONE), firma de frame para saltar frames idénticos, cadencia adaptativa (`BackdropIntervalMs`). API: `SetBackdropSink`, `ReleaseBackdropBuffer`. |
 | `Core/Direct2DBlurHelper.cs` | **Un solo escritor:** si `_backdropEnabled`, `RenderFrame` **no dibuja en el HWND** (rama `return`). Se eliminó la doble superficie de vidrio. |
-| `Core/ModernFormManager.cs` | `OnBlurBackdrop` / `ApplyBlurBackdrop` / `ClearBlurBackdrop`, `CalibrateBackdropInterval`, `AdaptNativeControlsToBackdrop` (controles GDI heredan `Color.Transparent`), `InvalidateChildren`. |
+| `Core/ModernFormManager.cs` | `OnBlurBackdrop` / `ApplyBlurBackdrop` / `ClearBlurBackdrop`, `CalibrateBackdropInterval` (retirado en la limpieza de 2026-12-02), `AdaptNativeControlsToBackdrop` (controles GDI heredan `Color.Transparent`), `InvalidateChildren`. |
 | `Core/ModernFormManager.cs` | Limpieza del backdrop al cambiar `BackdropType` y al desuscribir/disponer el form. |
 
 Detalles de diseño:
@@ -460,6 +465,189 @@ más nítidos.
 
 ---
 
+## Ronda 2026-11-30 — Híbrido nativo, GC, monitor y captura en reposo
+
+**Estado:** híbrido v2 `VERIFIED` por el usuario; GC/monitor/reposo `FIXED-UNVERIFIED`
+(build 0/0, falta la prueba visual y el harness).
+
+### Híbrido de blur v2 (Win11) — `0531812`
+
+Durante el bucle modal de arrastre/resize (`WM_ENTERSIZEMOVE`/`WM_SIZING`/`WM_MOVING`) el
+fondo pasa a **blur nativo de DWM** (`DwmExtendFrameIntoClientArea(-1)` +
+`ACCENT_ENABLE_BLURBEHIND`, sin Acrylic) y se suspende la captura custom. Al soltar, el
+material nativo se mantiene hasta el primer frame custom y luego se restaura el blur GPU, sin
+hueco negro. En Win10 no se activa. Opt-out: `FWF_HYBRID_NATIVE=0`.
+
+Se descartó el Acrylic de la v1 (`ACCENT_ENABLE_ACRYLICBLURBEHIND` +
+`DWMWA_SYSTEMBACKDROP_TYPE=3`) porque el usuario lo vio "feo" (tinte/grano distinto del blur
+custom). No quedó código muerto de la v1: `EnableAcrylic` sigue siendo necesario para
+`BackdropType.Acrylic`.
+
+**Evidencia:** build 0/0; el usuario validó el v2 el 2026-11-30 ("está bien").
+
+### GC no bloqueante fuera del tick — `c2125c6`
+
+`AnimationManager.LoopInternal` hacía `GC.Collect()` cada 600 frames: un GC completo
+bloqueante cada 3,6–5 s a 120–165 Hz, en plena animación. Ahora el tick solo cuenta frames;
+`TryCollectGarbageOnIdle()` corre en el `finally` del loop (fin de ráfaga) con
+`GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: false)`, como máximo
+una vez cada 600 frames. `ResetMetrics()` reinicia `_lastGcFrame`.
+
+**Evidencia:** build 0/0. `AUDIT.md` → `FWF-ANIM-001` queda `FIXED-UNVERIFIED` hasta el
+harness/observación del usuario.
+
+### Refresco del monitor donde está la ventana — `ce99224`
+
+`GetDisplayRefreshRate()` usaba el DC primario (`GetDeviceCaps(VREFRESH)`), así que un form en
+un monitor secundario a 60 Hz corría a la cadencia del primario (o al revés).
+`GetDisplayRefreshRate(string? deviceName)` usa `EnumDisplaySettings` con el dispositivo de
+`Screen.FromHandle(form.Handle)`; fallback al DC primario. Se recalcula al iniciar/finalizar el
+arrastre, al cambiar DPI y en `WM_DISPLAYCHANGE`; en Win10 `OnMoveActivity` detecta el cambio
+de monitor durante el arrastre.
+
+**Evidencia:** `DEVMODE` de 220 bytes; `EnumDisplaySettings` devuelve 120 Hz en este equipo
+(prueba temporal fuera del repo). Build 0/0. Falta la prueba visual multi-monitor.
+
+### Captura en reposo a ~30 Hz — `3d69e0e`
+
+Con el escritorio quieto el worker seguía haciendo `BitBlt` de toda la ventana al refresco del
+monitor y calculando la firma. Ahora, si la firma de la captura no cambia durante 250 ms,
+`_idleBackdrop` sube el intervalo de captura a 33 ms (~30 Hz). El loop sigue despertando al
+refresco, así que al cambiar la escena vuelve a plena cadencia en ≤ 33 ms.
+`ResetIdleCapture()` reinicia la ventana en arrastre/resize/DPI/cambio de monitor/
+`RequestRender`/`BlurAmount`; en Win10 `OnMoveActivity` lo resetea en cada mensaje del bucle.
+El camino nativo del híbrido no cambia (suspende la captura).
+
+**Evidencia:** build 0/0. `FWF_DUMP_BACKDROP=1` con el escritorio quieto deja de emitir frames
+(`fps=0`: no hay nada nuevo que pintar, el blur no está congelado); al mover una ventana
+detrás debe actualizarse en ≤ 33 ms y volver a 90–120 fps. Arrastrar en Win10 debe seguir
+fluido.
+
+### Cómo probar esta ronda
+
+```powershell
+$env:FWF_BACKDROP="Blur"; $env:FWF_DUMP_BACKDROP="1"; $env:FWF_BLUR_AMOUNT="20"
+dotnet run --project FluentWinForms\FluentWinForms.csproj
+# 1) Win11: arrastrar/redimensionar -> blur nativo sin delay; al soltar vuelve el custom.
+# 2) Mover una ventana detrás con el form quieto -> el backdrop se actualiza en <=33 ms.
+# 3) Mover el form entre monitores de distinto Hz -> el log muestra el Hz/intervalo destino.
+# 4) Opcional: FWF_HYBRID_NATIVE=0 para comparar el arrastre sin híbrido.
+Remove-Item Env:\FWF_BACKDROP, Env:\FWF_DUMP_BACKDROP, Env:\FWF_BLUR_AMOUNT, Env:\FWF_HYBRID_NATIVE
+```
+
+---
+
+## Ronda 2026-12-01 — Blur nativo permanente en Win11
+
+**Estado:** `FIXED-UNVERIFIED` (build 0/0; falta la prueba visual del usuario).
+
+**Pedido:** la transición del híbrido v2 (nativo al arrastrar → custom al soltar) se ve fea.
+Dejar el backdrop blur nativo de Windows **siempre**; se acepta que `BlurAmount` no aplique en
+Win11 porque el material nativo no expone intensidad.
+
+**Cambio:** `BackdropType.Blur` en Win11 activa `EnableNativeBlur()` al aplicar los efectos y
+se queda ahí: marco DWM extendido + `ACCENT_ENABLE_BLURBEHIND` (sin Acrylic, sin tinte). No se
+crea ni arranca `Direct2DBlurHelper` en ese camino, así que no hay captura, handoff ni repintado
+por frame: desaparece la transición nativo→custom. Se eliminó la máquina de estados
+`HybridBackdropState` y sus métodos de entrada/salida.
+
+- `BlurAmount`, `BackdropPerformanceMode` y `FWF_BLUR_AMOUNT` solo afectan al blur custom de
+  Win10 o al fallback; en Win11 no cambian la intensidad nativa.
+- `FWF_HYBRID_NATIVE=0` sigue siendo el opt-out (vuelve al custom en Win11 para comparar).
+- Si `EnableNativeBlur()` falla, se limpian los atributos parciales y arranca el blur custom.
+- Al cambiar a `None`/`Acrylic` o `Dispose` se retira el material nativo. (`TransparentStyle`
+  se eliminó en la ronda 2026-12-02.)
+- Acrylic y None quedan intactos. El motor custom se conserva para Win10/fallback; su limpieza
+  definitiva queda para después de validar este cambio.
+
+**Endurecimiento tras la revisión (2026-12-01):**
+- `EnableNativeBlur()` comprueba el HRESULT de `DwmExtendFrameIntoClientArea` y el BOOL de
+  `SetWindowCompositionAttribute`; si DWM rechaza el material, cae al blur custom en vez de
+  dejar la ventana negra con el motor custom detenido.
+- `HandleCreated` se suscribe siempre y reaplica el material nativo si el HWND se recrea.
+- El camino nativo activa doble buffer.
+- La `BackgroundImage` y su `BackgroundImageLayout` se conservan durante toda la sesión de Blur
+  y se restauran al salir solo si el usuario no puso otra; en custom se capturan antes de cada
+  reemplazo del frame, incluida una imagen/layout nuevos a mitad de sesión. Al entrar en nativo
+  se retira la imagen y se libera/anula el helper custom con `SafeDispose`. Los controles
+  ambientales vuelven con `ResetBackColor()` y los explícitos recuperan su color
+  (`TypeDescriptor`). Limitación conocida: `BackgroundImage = null` a mitad de Blur no se
+  distingue del null interno y puede reaparecer la imagen anterior al salir.
+- `Direct2DBlurHelper.Stop()` libera el `CancellationTokenSource` del worker (fuga preexistente
+  amplificada por crear/destruir helpers al entrar en nativo y al reasignar `TargetForm`).
+- Harness adaptado: `IsNativeBlurActive` distingue el modo nativo; en nativo los checks exigen
+  `BackgroundImage == null` y `_d2dBlurHelper == null`; el toggle valida la transición y omite
+  como SKIP las métricas GPU; throttle valida `_inMoveLoop` en nativo y blur live se omite. El
+  toggle exige además que Acrylic deje `BackgroundImage == null`.
+
+**Evidencia:** build 0/0. Harness pendiente de que lo ejecute el usuario. Pendiente la prueba
+visual: blur nativo quieto y en movimiento sin salto de brillo, arrastre fluido, borde
+Skia/controles correctos, y limpieza al cambiar de backdrop o de monitor/DPI.
+
+### Cómo probar esta ronda
+
+```powershell
+$env:FWF_BACKDROP="Blur"; $env:FWF_DUMP_BACKDROP="1"
+dotnet run --project FluentWinForms\FluentWinForms.csproj
+# 1) Quieto: la ventana debe mostrar el blur nativo de Windows (sin frames custom).
+# 2) Arrastrar/redimensionar: mismo material, sin transición ni salto de brillo al soltar.
+# 3) Cambiar a Acrylic/None: no debe quedar el blur nativo pegado.
+# 4) Opcional: FWF_HYBRID_NATIVE=0 para comparar con el blur custom.
+Remove-Item Env:\FWF_BACKDROP, Env:\FWF_DUMP_BACKDROP, Env:\FWF_HYBRID_NATIVE
+```
+
+---
+
+## Ronda 2026-12-02 — Limpieza de API de `ModernFormManager`
+
+**Estado:** `FIXED-UNVERIFIED` (build 0/0; falta la prueba visual del usuario).
+
+**Pedido:** `BlurAmount` ya no cambiaba nada en Win11 y varias propiedades públicas eran
+dudosas o redundantes. Quitarlas de la vista y automatizar lo que sí hacían.
+
+**API eliminada:** `BlurAmount`, `BackdropPerformanceMode`, `UseModernRoundedCorners`,
+`ForceDarkModeTitleBar` y `TransparentStyle`.
+
+**Comportamiento automático que las reemplaza:**
+- **Intensidad:** el motor custom conserva su valor interno (`20f`); `FWF_BLUR_AMOUNT` queda
+  como override de diagnóstico del camino custom. En Win11 no aplica.
+- **Rendimiento:** la cadencia sigue el refresco del monitor y los estados de foco/minimizado;
+  se eliminó la calibración por coste del modo rendimiento.
+- **Esquinas:** en Blur/Acrylic manda DWM (`DWMWCP_ROUND` si `BorderRadius > 0`); en
+  None la región GDI dibuja el radio y DWM queda en `DWMWCP_DONOTROUND` para no redondear
+  dos veces. `BorderRadius == 0` deja la ventana recta en todos los backdrops.
+- **Title bar:** `ApplyTitleBarTheme()` decide `DWMWA_USE_IMMERSIVE_DARK_MODE` por la
+  luminancia del `BackColor` efectivo, después de `UpdateFormBackground()`.
+- **Transparencia:** `Form.BackColor` + `Form.TransparencyKey` nativos; el manager conserva y
+  restaura ambos al entrar/salir de Blur/Acrylic.
+
+**Archivos:** `ModernFormManager.cs`, `Form1.Designer.cs` (asignaciones eliminadas) y
+`StressTests/Program.cs` (sin `Set`/`Read` de las propiedades borradas). El
+`BackdropType = Blur` del diseñador es un cambio local previo a esta limpieza (HEAD tenía
+`None`) que se conserva para la validación visual del blur nativo.
+
+**Evidencia:** build 0/0; `revisor` **APROBADO** (2 pases: se corrigieron el title bar al
+desuscribir y las esquinas en caliente). Pendiente la prueba visual: blur nativo permanente,
+esquinas según `BorderRadius`, title bar automático y limpieza Blur→Acrylic→None.
+
+**Fuera de alcance:** la limpieza de Acrylic→None (accent DWM) es una limitación
+preexistente que no toca esta limpieza de API; queda en la tabla de pruebas pendientes.
+
+### Cómo probar esta ronda
+
+```powershell
+$env:FWF_BACKDROP="Blur"; $env:FWF_DUMP_BACKDROP="1"
+dotnet run --project FluentWinForms\FluentWinForms.csproj
+# 1) Blur: el material nativo sigue igual que antes (la limpieza no lo toca).
+# 2) Poner BorderRadius = 0 por código: la ventana debe quedar recta; con >0, redondeada.
+# 3) En un form CON BORDE, cambiar el BackColor a uno claro: el title bar debe pasar a
+#    claro; oscuro -> oscuro. (Form1 es FormBorderStyle.None y no muestra title bar.)
+# 4) Cambiar Blur -> Acrylic -> None: no debe quedar material nativo pegado.
+Remove-Item Env:\FWF_BACKDROP, Env:\FWF_DUMP_BACKDROP
+```
+
+---
+
 ## Pruebas pendientes del usuario
 
 | # | Bug | Qué probar | Estado |
@@ -467,16 +655,24 @@ más nítidos.
 | 1 | A | Halos de botones + label GDI con Blur | ✅ `VERIFIED` |
 | 2 | B | Mover la ventana con `BorderThickness > 0`: nada debe salir del form | ✅ `VERIFIED` ("ya no se asoma nada") |
 | 3 | C | Arrastrar: ¿live, fluido y con el aspecto del `ModernGlassPanel`? | ⏳ pendiente (iteración 4) |
-| 4 | C | `BackdropPerformanceMode`: normal (fluido) vs rendimiento (menos CPU) | ⏳ pendiente |
+| 4 | C | `BackdropPerformanceMode` | ✅ eliminado: la cadencia sigue el monitor automáticamente |
 | 5 | C | RAM estable (<100 MB) tras mover un rato | ✅ medido (88 MB) |
 | 5 | D | Cambiar escala/monitor con la app abierta: borde y blur alineados | ⏳ pendiente |
+| 6 | E | Híbrido v2 (Win11): arrastrar/redimensionar sin delay; al soltar vuelve el blur custom | ✅ `VERIFIED` (2026-11-30); superado por el nativo permanente |
+| 7 | E | Mover el form entre monitores de distinto Hz: el log muestra el intervalo del destino | ⏳ pendiente |
+| 8 | E | Escritorio quieto: `fps=0`; mover algo detrás: actualiza en ≤ 33 ms | ⏳ pendiente |
+| 9 | E | Hover/click/ripple sin hitch; RAM estable en el harness tras el GC no bloqueante | ⏳ pendiente |
+| 10 | E | Blur nativo permanente: quieto y en movimiento, sin transición ni salto de brillo | ⏳ pendiente |
+| 11 | E | Cambiar Blur → Acrylic/None: no debe quedar el material nativo pegado | ⏳ pendiente |
+| 12 | E | `FWF_BLUR_AMOUNT` solo afecta al blur custom de Win10/fallback (diagnóstico) | ⏳ pendiente |
+| 13 | E | Esquinas según `BorderRadius` (0 = recto) y title bar automático claro/oscuro | ⏳ pendiente |
 
 ### Tanda única de pruebas (C iteración 2 + D)
 
 ```powershell
 $env:FWF_BACKDROP="Blur"; $env:FWF_BLUR_AMOUNT="1"; $env:FWF_BORDER_THICKNESS="2"; $env:FWF_USE_SKIA="1"
 dotnet run --project FluentWinForms\FluentWinForms.csproj
-# 1) arrastrar: fluidez + halos  2) subir BlurAmount por código/variable y comparar
+# 1) arrastrar: fluidez + halos  2) subir FWF_BLUR_AMOUNT y comparar
 # 3) mover a otro monitor o cambiar la escala de Windows
 Remove-Item Env:\FWF_BACKDROP, Env:\FWF_BLUR_AMOUNT, Env:\FWF_BORDER_THICKNESS, Env:\FWF_USE_SKIA
 ```
@@ -492,6 +688,7 @@ Remove-Item Env:\FWF_BACKDROP, Env:\FWF_BLUR_AMOUNT, Env:\FWF_BORDER_THICKNESS, 
 | 2026-11-18 | C | ⚠️ parcial | sin parpadeo y halos OK, pero "parece que va a 12 fps", "se ve como tomando fotos", "muy borroso incluso con 1" → iteración 2 |
 | 2026-11-18 | C | ⚠️ parcial | "ni siquiera es live, solo una screen y empeoró"; "el blur se ve feo, mirá el ModernGlassPanel" → iteración 3 (live + receta del panel) |
 | 2026-11-18 | C | ⚠️ parcial | "parece un monitor de captura"; pide modo rendimiento + modo normal vsync; reporta RAM a ~200 MB → iteración 4 (modos + fix de memoria) |
+| 2026-11-30 | E | ✅ PASS | Híbrido v2: "está bien"; blur nativo en arrastre, custom al soltar |
 
 ---
 
@@ -506,6 +703,7 @@ Remove-Item Env:\FWF_BACKDROP, Env:\FWF_BLUR_AMOUNT, Env:\FWF_BORDER_THICKNESS, 
 | `FWF_BORDER_THICKNESS=<n>` | Fuerza el grosor del borde (necesario para ver el overlay). |
 | `FWF_USE_SKIA=1\|0` | Fuerza el motor Skia del borde. |
 | `FWF_FAKE_DPI=<n>` | Simula un cambio de DPI a los 2.5 s (prueba la invalidación de cachés). |
+| `FWF_HYBRID_NATIVE=0` | Desactiva el blur nativo de DWM durante el arrastre en Win11 (vuelve al blur custom). |
 
 **Receta para probar B y C sin tocar `Form1.Designer.cs`:**
 
@@ -524,11 +722,11 @@ Todos son solo diagnóstico y no cambian el comportamiento si la variable no est
 ## Rollback
 
 ```powershell
-# Bug A + B (todo lo commiteado)
-git checkout -- FluentWinForms/Core/Direct2DBlurHelper.cs FluentWinForms/Core/ModernFormManager.cs
+# Código del blur (GPU/híbrido, GC, monitor, reposo)
+git revert 3d69e0e ce99224 c2125c6 0531812
 
 # Documentos
-git checkout -- AUDIT.md PROGRESS.md
+git checkout -- AUDIT.md PROGRESS.md NOTES.md
 ```
 
 `FluentWinForms/Form1.Designer.cs` **nunca** se incluye: es tu archivo de trabajo.

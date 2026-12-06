@@ -34,7 +34,7 @@ namespace FluentWinForms.Core
             // de 500 ms) y se programa un repintado de recuperación: un fallo
             // transitorio no degrada el control a un motor GDI feo ni lo deja
             // vacío para siempre. En el diseñador no se pinta ni se reintenta.
-            if (!_isRenderable || _gdiWrapper == null || _skCanvas == null || _skBitmap == null)
+            if (!_isRenderable || _presentationBitmap == null || _skCanvas == null || _skBitmap == null)
             {
                 if (!DesignMode)
                 {
@@ -168,9 +168,9 @@ namespace FluentWinForms.Core
                 // Presentación zero-copy de los píxeles de Skia (blit 1:1,
                 // sin dibujo GDI): es el único punto de contacto con el
                 // paint de WinForms, requerido por la arquitectura HWND.
-                if (_gdiWrapper != null)
+                if (_presentationBitmap != null)
                 {
-                    e.Graphics.DrawImageUnscaled(_gdiWrapper, 0, 0);
+                    e.Graphics.DrawImageUnscaled(_presentationBitmap, 0, 0);
                 }
 
                 // Paint exitoso: cancela un reintento pendiente para no
@@ -861,8 +861,10 @@ namespace FluentWinForms.Core
             if (node.Badge.IsVisible)
             {
                 float bHalf = (float)(node.Badge.Size * 0.5);
-                float bX = node.Layout.Right + (float)node.Badge.OffsetX - bHalf;
-                float bY = node.Layout.Top + (float)node.Badge.OffsetY + bHalf;
+                // Alinear al píxel el centro evita el borde y el dígito
+                // borrosos cuando el layout cae en coordenadas fraccionarias.
+                float bX = MathF.Round(node.Layout.Right + (float)node.Badge.OffsetX - bHalf);
+                float bY = MathF.Round(node.Layout.Top + (float)node.Badge.OffsetY + bHalf);
 
                 _sharedPaint.Reset();
                 _sharedPaint.IsAntialias = true;
@@ -873,10 +875,25 @@ namespace FluentWinForms.Core
                 if (!string.IsNullOrEmpty(node.Badge.Text))
                 {
                     _sharedPaint.Color = node.Badge.TextColor.ToSKColor();
-                    _sharedFont ??= new SKFont();
-                    _sharedFont.Size = (float)(node.Badge.Size * 0.55);
-                    _sharedFont.Embolden = true;
-                    canvas.DrawText(node.Badge.Text, bX, bY + _sharedFont.Size * 0.35f, SKTextAlign.Center, _sharedFont, _sharedPaint);
+                    // Fuente propia del badge: reutilizar `_sharedFont` dejaba
+                    // Embolden=true y el subpixel del texto de contenido, lo
+                    // que emborronaba el dígito (y contaminaba nodos vecinos).
+                    if (_sharedBadgeFont == null)
+                    {
+                        _sharedBadgeFont = new SKFont
+                        {
+                            Typeface = GetOrCreateTypeface("Segoe UI", true, false),
+                            Embolden = false,               // typeface Bold real, sin faux-bold
+                            Subpixel = false,               // sin LCD sobre superficie con alfa
+                            Edging = SKFontEdging.Antialias,
+                            Hinting = SKFontHinting.Full
+                        };
+                    }
+                    _sharedBadgeFont.Size = Math.Max(8f, MathF.Round((float)(node.Badge.Size * 0.55)));
+
+                    SKFontMetrics metrics = _sharedBadgeFont.Metrics;
+                    float baseline = MathF.Round(bY - (metrics.Ascent + metrics.Descent) / 2f);
+                    canvas.DrawText(node.Badge.Text, bX, baseline, SKTextAlign.Center, _sharedBadgeFont, _sharedPaint);
                 }
 
                 _sharedPaint.Reset();

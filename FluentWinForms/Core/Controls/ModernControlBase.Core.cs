@@ -204,7 +204,10 @@ namespace FluentWinForms.Core
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            using (Graphics g = CreateGraphics()) { _dpiScale = g.DpiX / 96f; }
+            // DeviceDpi ya es válido tras crear el handle: evita un HDC GDI
+            // (CreateGraphics) solo para leer el DPI.
+            int dpi = DeviceDpi;
+            if (dpi > 0) _dpiScale = dpi / 96f;
             RebuildCanvas();
             UpdatePhysicalBounds(); // 🔥 Reserva margen de sombra/glow ANTES del primer paint
 
@@ -366,11 +369,12 @@ namespace FluentWinForms.Core
         // Buffers de Memoria
         private SKBitmap? _skBitmap;
         private SKCanvas? _skCanvas;
-        private Bitmap? _gdiWrapper;
+        private Bitmap? _presentationBitmap;
 
         protected SKPath? _sharedPath;
         protected SKPaint? _sharedPaint;
         protected SKFont? _sharedFont;
+        protected SKFont? _sharedBadgeFont;
         private SKRect _lastBasePathRect;
         private float _lastBasePathRadius = -1f;
         private SKShader? _cachedBaseGradientShader;
@@ -424,7 +428,7 @@ namespace FluentWinForms.Core
 
             _lastRebuildAttempt = DateTime.Now;
 
-            SafeDispose(ref _gdiWrapper);
+            SafeDispose(ref _presentationBitmap);
             SafeDispose(ref _skCanvas);
             SafeDispose(ref _skBitmap);
 
@@ -443,7 +447,7 @@ namespace FluentWinForms.Core
                 _skCanvas = new SKCanvas(_skBitmap);
 
                 // 🔥 MAGIA DE ARQUITECTO: Mapeo de memoria directo (Zero-Copy)
-                _gdiWrapper = new Bitmap(Width, Height, _skBitmap.RowBytes, PixelFormat.Format32bppPArgb, _skBitmap.GetPixels());
+                _presentationBitmap = new Bitmap(Width, Height, _skBitmap.RowBytes, PixelFormat.Format32bppPArgb, _skBitmap.GetPixels());
 
                 _isRenderable = true;
             }
@@ -451,7 +455,7 @@ namespace FluentWinForms.Core
             {
                 Trace.TraceError($"[ModernForms Core] Falla de buffers (OOM): {ex}");
                 _isRenderable = false;
-                SafeDispose(ref _gdiWrapper);
+                SafeDispose(ref _presentationBitmap);
                 SafeDispose(ref _skCanvas);
                 SafeDispose(ref _skBitmap);
             }
@@ -483,9 +487,10 @@ namespace FluentWinForms.Core
                 _visualNode?.ReleaseNativeResources();
                 SafeDispose(ref _sharedPaint);
                 SafeDispose(ref _sharedFont);
+                SafeDispose(ref _sharedBadgeFont);
                 SafeDispose(ref _sharedPath);
                 SafeDispose(ref _cachedBaseGradientShader);
-                SafeDispose(ref _gdiWrapper);
+                SafeDispose(ref _presentationBitmap);
                 SafeDispose(ref _skCanvas);
                 SafeDispose(ref _skBitmap);
                 SafeDispose(ref _cachedClipPath);

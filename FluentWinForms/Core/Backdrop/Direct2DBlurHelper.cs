@@ -107,6 +107,14 @@ namespace FluentWinForms.Core
         private long _bdLastSignature;
         private long _bdLastCaptureSignature;
         private int _bdInFlight;
+
+        // Cadencia de reposo: si la captura no cambia durante un tiempo, el
+        // BitBlt baja a ~30 Hz. El loop sigue despertando al refresco del
+        // monitor, así que al cambiar la escena vuelve a 120/165 Hz en <= 33 ms.
+        private const int IdleBackdropIntervalMs = 33;
+        private const int IdleBackdropDelayMs = 250;
+        private volatile bool _idleBackdrop;
+        private long _bdLastCaptureChangeTicks;
         private long _bdLastEnqueueTicks;
         private static int _dumpDone;
         private int _bdLastRadius;
@@ -115,6 +123,7 @@ namespace FluentWinForms.Core
 
         private float _blurAmount = 20f;
         private volatile bool _running;
+        private volatile bool _suspended;
         private CancellationTokenSource? _cts;
         private bool _disposed;
 
@@ -138,6 +147,7 @@ namespace FluentWinForms.Core
                     // con el escritorio quieto el early-return no dejaría
                     // re-difuminar. Todo bajo el lock para que el hilo de render
                     // no reescriba las firmas con el frame viejo.
+                    ResetIdleCapture();
                     Interlocked.Exchange(ref _bdLastTicks, 0);
                     Interlocked.Exchange(ref _bdLastSignature, 0);
                     Interlocked.Exchange(ref _bdLastCaptureSignature, 0);
@@ -167,7 +177,13 @@ namespace FluentWinForms.Core
             // si la UI está pintando, el render esperaba ~20 ms y el pipeline
             // quedaba serializado. Los bounds se cachean desde eventos (hilo UI)
             // y el worker solo lee la instantánea. Se desuscriben en Dispose.
-            _boundsChangedHandler = (s, e) => _updateBoundsAction();
+            _boundsChangedHandler = (s, e) =>
+            {
+                _updateBoundsAction();
+                // Mover/redimensionar (aunque sea por código) debe capturar
+                // al refresco pleno, no esperar la cadencia de reposo.
+                ResetIdleCapture();
+            };
             _form.LocationChanged += _boundsChangedHandler;
             _form.SizeChanged += _boundsChangedHandler;
             _updateBoundsAction();
@@ -177,11 +193,14 @@ namespace FluentWinForms.Core
         {
             if (_running || _form.IsDisposed) return;
             _running = true;
-            _cts = new CancellationTokenSource();
+            var cts = new CancellationTokenSource();
+            _cts = cts;
+            CancellationToken token = cts.Token;
+            ResetIdleCapture();
 
             SetWindowDisplayAffinity(_form.Handle, WDA_EXCLUDEFROMCAPTURE);
 
-            Thread renderThread = new Thread(() => RenderLoop(_cts.Token))
+            Thread renderThread = new Thread(() => RenderLoop(token))
             {
                 IsBackground = true,
                 Priority = ThreadPriority.BelowNormal,
@@ -196,12 +215,16 @@ namespace FluentWinForms.Core
             {
                 ExecuteRender();
 
+                // El worker espera la cadencia real en vez de despertar cada
+                // 4 ms para hacer early-return. HighPerformance = refresco del
+                // monitor; PowerSaving mantiene el suelo de 33 ms; Idle = 1 s.
+                int interval = Math.Max(1, BackdropIntervalMs);
                 int delay = CurrentState switch
                 {
-                    BlurRenderState.HighPerformance => 4,
-                    BlurRenderState.PowerSaving => 33,
+                    BlurRenderState.HighPerformance => interval,
+                    BlurRenderState.PowerSaving => Math.Max(33, interval),
                     BlurRenderState.Idle => 1000,
-                    _ => 16
+                    _ => interval
                 };
 
                 try
@@ -216,7 +239,15 @@ namespace FluentWinForms.Core
         {
             if (!_running) return;
             _running = false;
-            _cts?.Cancel();
+
+            // Liberar el CTS al parar: antes se quedaba vivo hasta el final
+            // del proceso. El worker captura el token y su WaitHandle; tras
+            // Cancel/Dispose el WaitOne sale por el catch y termina el hilo.
+            CancellationTokenSource? cts = _cts;
+            _cts = null;
+            try { cts?.Cancel(); } catch { }
+            try { cts?.Dispose(); } catch { }
+
             try
             {
                 if (!_form.IsDisposed && _form.IsHandleCreated)
@@ -225,15 +256,39 @@ namespace FluentWinForms.Core
             catch { }
         }
 
+        /// <summary>
+        /// Suspende/reanuda la producción de frames sin matar el hilo. El
+        /// híbrido de Win11 lo usa mientras el material nativo (blur DWM)
+        /// cubre la ventana: no tiene sentido capturar ni difuminar por
+        /// detrás. Al reanudar se invalidan las firmas para forzar un frame
+        /// fresco aunque el escritorio no haya cambiado.
+        /// </summary>
+        public void SetSuspended(bool suspended)
+        {
+            _suspended = suspended;
+            if (!suspended)
+            {
+                ResetIdleCapture();
+                Interlocked.Exchange(ref _bdLastTicks, 0);
+                Interlocked.Exchange(ref _bdLastSignature, 0);
+                Interlocked.Exchange(ref _bdLastCaptureSignature, 0);
+                Interlocked.Exchange(ref _gpuRetryTicks, 0);
+            }
+        }
+
         public void ForceImmediateRender(bool isDragging = false)
         {
-            if (!_running || _form.IsDisposed || !_form.IsHandleCreated || !_form.Visible) return;
-            CurrentState = isDragging ? BlurRenderState.PowerSaving : BlurRenderState.HighPerformance;
+            if (_suspended || !_running || _form.IsDisposed || !_form.IsHandleCreated || !_form.Visible) return;
+            // Arrastrar ya no baja a ~30 fps: el frame se pide a la cadencia
+            // del monitor. `isDragging` se conserva por compatibilidad de API.
+            _ = isDragging;
+            CurrentState = BlurRenderState.HighPerformance;
             ExecuteRender();
         }
 
         private void ExecuteRender()
         {
+            if (_suspended) return;
             try
             {
                 if (_form.IsDisposed || !_form.IsHandleCreated) return;
@@ -331,12 +386,26 @@ namespace FluentWinForms.Core
         }
 
         /// <summary>
+        /// Fuerza la captura a cadencia plena tras una interacción (arrastre,
+        /// resize, DPI, cambio de monitor): si el escritorio estaba quieto, el
+        /// primer frame no debe esperar el intervalo de reposo.
+        /// </summary>
+        public void ResetIdleCapture()
+        {
+            _idleBackdrop = false;
+            // Arranca la ventana de 250 ms desde ahora: si la escena sigue
+            // quieta, la captura baja a ~30 Hz; si cambia, vuelve al refresco.
+            Interlocked.Exchange(ref _bdLastCaptureChangeTicks, Stopwatch.GetTimestamp());
+        }
+
+        /// <summary>
         /// Pide un frame al worker sin bloquear al que llama. Es lo que se usa
         /// desde el hilo UI (resize, DPI): `ForceImmediateRender` ejecuta
         /// BitBlt + blur bajo el lock y bloquea la UI.
         /// </summary>
         public void RequestRender()
         {
+            ResetIdleCapture();
             Interlocked.Exchange(ref _bdLastTicks, 0);
             Interlocked.Exchange(ref _bdLastCaptureSignature, 0);
         }
@@ -349,6 +418,7 @@ namespace FluentWinForms.Core
         public void NotifyDpiChanged()
         {
             _dpiDirty = true;
+            ResetIdleCapture();
             Interlocked.Exchange(ref _bdLastTicks, 0);
             Interlocked.Exchange(ref _bdLastSignature, 0);
             Interlocked.Exchange(ref _bdLastCaptureSignature, 0);
@@ -451,15 +521,23 @@ namespace FluentWinForms.Core
             else
             {
                 // Reactivar sin arrastrar un cooldown de un fallo anterior.
+                ResetIdleCapture();
                 Interlocked.Exchange(ref _gpuRetryTicks, 0);
             }
         }
 
+        private int _backdropIntervalMs = 60;
+
         /// <summary>
-        /// Cadencia del backdrop. La calibra el consumidor con el coste real de
-        /// repintar la ventana: repintar de más satura el hilo UI.
+        /// Cadencia del backdrop. En modo normal es `1000/hz` (refresco del
+        /// monitor); el modo rendimiento la calibra con el coste real de
+        /// repintar la ventana. Se lee desde el hilo de render con Volatile.
         /// </summary>
-        public int BackdropIntervalMs { get; set; } = 60;
+        public int BackdropIntervalMs
+        {
+            get => Volatile.Read(ref _backdropIntervalMs);
+            set => Volatile.Write(ref _backdropIntervalMs, Math.Max(1, value));
+        }
 
         /// <summary>Devuelve el buffer entregado al sink. El manager DEBE llamarlo.</summary>
         public void ReleaseBackdropBuffer(byte[]? buffer)
@@ -552,6 +630,7 @@ namespace FluentWinForms.Core
             long now = Stopwatch.GetTimestamp();
             long last = Interlocked.Read(ref _bdLastTicks);
             int interval = Math.Max(1, BackdropIntervalMs);
+            if (_idleBackdrop) interval = Math.Max(interval, IdleBackdropIntervalMs);
             if (last != 0 && (now - last) * 1000L / Stopwatch.Frequency < interval) return false;
 
             Interlocked.Exchange(ref _bdLastTicks, now);
@@ -570,7 +649,22 @@ namespace FluentWinForms.Core
             // de difuminar).
             int captureBytes = w * h * 4;
             long captureSignature = ComputeSignaturePtr(_dibBits, captureBytes);
-            if (captureSignature == _bdLastCaptureSignature) return;
+            if (captureSignature == _bdLastCaptureSignature)
+            {
+                // Escritorio quieto: tras IdleBackdropDelayMs sin cambios,
+                // bajar el BitBlt a ~30 Hz. El loop sigue despertando al
+                // refresco del monitor y BackdropDue aplica el intervalo;
+                // al cambiar la captura se vuelve al refresco pleno.
+                long nowTicks = Stopwatch.GetTimestamp();
+                long lastChange = Interlocked.Read(ref _bdLastCaptureChangeTicks);
+                if (!_idleBackdrop && lastChange != 0 &&
+                    (nowTicks - lastChange) * 1000L / Stopwatch.Frequency >= IdleBackdropDelayMs)
+                    _idleBackdrop = true;
+                return;
+            }
+
+            _idleBackdrop = false;
+            Interlocked.Exchange(ref _bdLastCaptureChangeTicks, Stopwatch.GetTimestamp());
 
             // Intensidad en píxeles físicos. Con sigma < 1 px no se difumina
             // (sería invisible); a partir de ahí, siempre.
@@ -584,7 +678,7 @@ namespace FluentWinForms.Core
             int sw = Math.Max(1, w / d);
             int sh = Math.Max(1, h / d);
 
-            EnsureBackdropResources(sw, sh, w, h);
+            EnsureBackdropResources(sw, sh);
             if (_bdBits == IntPtr.Zero || _bdWork == null || _dibBits == IntPtr.Zero) return;
 
             // Downscale (o copia 1:1) con GDI: HALFTONE promedia el bloque.
@@ -597,8 +691,8 @@ namespace FluentWinForms.Core
             if (blur)
             {
                 // Blur en GPU (D2D GaussianBlur, sigma en píxeles de trabajo).
-                // El fallback CPU (dos pasadas de caja ≈ gaussiana) cubre
-                // Win7 sin D2D 1.1 o un dispositivo D3D caído. Nota: dos
+                // El fallback CPU (dos pasadas de caja ≈ gaussiana) cubre un
+                // dispositivo D3D/D2D caído. Nota: dos
                 // pasadas de caja de radio r equivalen a σ ≈ 0.82·r, así que
                 // el fallback difumina ~20% menos que la GPU con el mismo
                 // BlurAmount (documentado; no se recalibra para conservar la
@@ -613,22 +707,14 @@ namespace FluentWinForms.Core
                 _bdLastRadius = r;
             }
 
-            int bytes = w * h * 4;
-            if (blur)
-            {
-                // Volver al tamaño real: con blur ancho el remuestreo no se nota.
-                Marshal.Copy(_bdWork, 0, _bdBits, smallBytes);
-                SetStretchBltMode(_dibDc, HALFTONE);
-                if (!StretchBlt(_dibDc, 0, 0, w, h, _bdDc, 0, 0, sw, sh, SRCCOPY)) return;
-                Marshal.Copy(_dibBits, _bdWork, 0, bytes);
-            }
-            else
-            {
-                bytes = smallBytes;
-            }
+            // El frame se queda en tamaño reducido (d=1 si no hay blur): el
+            // upscale final lo hace BackgroundImageLayout = Stretch al pintar.
+            // Así se evitan las pasadas a resolución completa (StretchBlt,
+            // Marshal.Copy, tinte y firma).
+            int bytes = smallBytes;
 
             // Tinte de vidrio (blanco 40), igual que el ModernGlassPanel.
-            ApplyGlassTint(_bdWork, w * h);
+            ApplyGlassTint(_bdWork, sw * sh);
 
             // Si el backdrop no cambió (ventana quieta, escritorio quieto) no hay
             // nada que repintar; pero la captura SÍ se procesó, así que se
@@ -650,7 +736,7 @@ namespace FluentWinForms.Core
 
             // Diagnóstico (solo con FWF_DUMP_BACKDROP=1): volcar el primer backdrop a PNG.
             if (Environment.GetEnvironmentVariable("FWF_DUMP_BACKDROP") == "1")
-                DumpBackdropOnce(w, h, bytes);
+                DumpBackdropOnce(sw, sh, bytes);
 
             try
             {
@@ -663,7 +749,7 @@ namespace FluentWinForms.Core
                 Buffer.BlockCopy(_bdWork, 0, handoff, 0, bytes);
 
                 Interlocked.Exchange(ref _bdLastEnqueueTicks, Stopwatch.GetTimestamp());
-                sink(handoff, w, h);
+                sink(handoff, sw, sh);
                 // Solo se "compromete" la captura cuando el frame se entregó.
                 _bdLastCaptureSignature = captureSignature;
             }
@@ -935,7 +1021,7 @@ namespace FluentWinForms.Core
             }
         }
 
-        private void EnsureBackdropResources(int sw, int sh, int fullW, int fullH)
+        private void EnsureBackdropResources(int sw, int sh)
         {
             if (_bdW != sw || _bdH != sh || _bdBits == IntPtr.Zero)
             {
@@ -958,9 +1044,9 @@ namespace FluentWinForms.Core
                 ReleaseDC(IntPtr.Zero, screenDc);
             }
 
-            // El buffer debe caber también el frame final a tamaño real (el
-            // camino de blur fuerte trabaja a 1/2 y luego sube).
-            int need = Math.Max(sw * sh, fullW * fullH) * 4;
+            // El frame se queda en tamaño reducido: el upscale lo hace
+            // BackgroundImageLayout = Stretch al pintar.
+            int need = sw * sh * 4;
             if (_bdWork == null || _bdWork.Length < need)
                 _bdWork = new byte[need];
             else if (_bdWork.Length > (long)need * 4)
@@ -1042,6 +1128,10 @@ namespace FluentWinForms.Core
             if (_disposed) return;
             _disposed = true;
             Stop();
+
+            // Defensivo: si un Start falló a medias, no dejar el CTS.
+            try { _cts?.Dispose(); } catch { }
+            _cts = null;
 
             if (_boundsChangedHandler != null)
             {
