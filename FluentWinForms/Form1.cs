@@ -111,14 +111,19 @@ namespace FluentWinForms
 
         private void Form1_Load(object sender, EventArgs e)
         {
-            // Se guarda el delegado para poder darlo de baja: el evento es
-            // estático y cada Form1 dejaba un handler permanente.
-            _frameTickedHandler = dt => Debug.WriteLine(AnimationManager.DumpDiagnostics());
-            AnimationManager.FrameTicked += _frameTickedHandler;
+            // Diagnóstico de animación bajo demanda: sin FWF_DUMP_ANIM=1 no
+            // se suscribe al evento estático ni imprime una línea por frame.
+            if (Environment.GetEnvironmentVariable("FWF_DUMP_ANIM") == "1")
+            {
+                // Se guarda el delegado para poder darlo de baja: el evento es
+                // estático y cada Form1 dejaba un handler permanente.
+                _frameTickedHandler = dt => Debug.WriteLine(AnimationManager.DumpDiagnostics());
+                AnimationManager.FrameTicked += _frameTickedHandler;
 
-            // `Dispose()` NO dispara FormClosed: hay que cubrir ambos caminos.
-            FormClosed += (s, args) => UnsubscribeFrameTicked();
-            Disposed += (s, args) => UnsubscribeFrameTicked();
+                // `Dispose()` NO dispara FormClosed: hay que cubrir ambos caminos.
+                FormClosed += (s, args) => UnsubscribeFrameTicked();
+                Disposed += (s, args) => UnsubscribeFrameTicked();
+            }
             //var btnPrueba = FluentElement.Design("btnTest")
             //    .Layout(50, 50, 150, 45)
             //    .Content("¡Motor Listo!", "#fff", 12)

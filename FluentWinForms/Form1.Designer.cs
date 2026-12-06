@@ -37,12 +37,12 @@ namespace FluentWinForms
             // 
             // modernFormManager1
             // 
-            modernFormManager1.BackdropType = Core.FormBackdropType.Blur;
-            modernFormManager1.BorderColor = Color.FromArgb(40, 255, 255, 255);
-            modernFormManager1.BorderRadius = 12;
+            modernFormManager1.BackdropType = Core.FormBackdropType.None;
+            modernFormManager1.BorderColor = Color.Gray;
+            modernFormManager1.BorderRadius = 15;
             modernFormManager1.BorderThickness = 0F;
-            modernFormManager1.DragControl = null;
-            modernFormManager1.DragOpacity = 1D;
+            modernFormManager1.DragControl = this;
+            modernFormManager1.DragOpacity = 0.5D;
             modernFormManager1.EnableDrag = true;
             modernFormManager1.TargetForm = this;
             // 
@@ -50,7 +50,7 @@ namespace FluentWinForms
             // 
             AutoScaleDimensions = new SizeF(8F, 20F);
             AutoScaleMode = AutoScaleMode.Font;
-            BackColor = Color.Teal;
+            BackColor = Color.Turquoise;
             BackgroundImageLayout = ImageLayout.Stretch;
             ClientSize = new Size(1116, 512);
             DoubleBuffered = true;

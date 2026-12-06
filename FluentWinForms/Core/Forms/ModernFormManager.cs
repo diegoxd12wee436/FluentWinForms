@@ -83,6 +83,7 @@ namespace FluentWinForms.Core
         private Bitmap? _desktopAcrylicCache;
         private bool _disposed;
         private bool _fakeDpiScheduled;
+        private System.Windows.Forms.Timer? _fakeDpiTimer;
 
         [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
@@ -234,6 +235,57 @@ namespace FluentWinForms.Core
         public ModernFormManager() { }
         public ModernFormManager(IContainer container) { container?.Add(this); }
 
+        /// <summary>
+        /// Libera el overlay del form actual. Se usa al reasignar TargetForm y
+        /// al morir el manager: antes el setter creaba uno nuevo sin soltar el
+        /// anterior, dejando una ventana flotante huérfana.
+        /// </summary>
+        private void DisposeOverlay()
+        {
+            if (_overlayWindow == null) return;
+            try { _overlayWindow.Dispose(); } catch { }
+            _overlayWindow = null;
+            // El bitmap ya empujado pertenece a la ventana liberada.
+            _overlayBitmapPushed = false;
+        }
+
+        /// <summary>
+        /// Oculta el overlay cuando ya no hay borde que mostrar. Su superficie
+        /// layered conserva el último bitmap compuesto, así que soltar la caché
+        /// no basta: hay que ocultar la ventana para que no quede pegado.
+        /// </summary>
+        private void ClearPushedBorder()
+        {
+            if (_overlayWindow is { IsDisposed: false })
+                _overlayWindow.ClearSkiaBitmapForOverlay();
+            _overlayBitmapPushed = false;
+
+            // Sin borde no hace falta retener el ARGB de toda la ventana
+            // (~33 MB a 4K). El próximo paint lo reconstruye si vuelve.
+            SafeDispose(ref _borderPresentationBitmap);
+            SafeDispose(ref _skBorderBitmap);
+        }
+
+        /// <summary>
+        /// Marca el borde cacheado como no vigente. El próximo paint lo
+        /// reconstruye y lo vuelve a empujar al overlay. Con el form oculto no
+        /// habrá paint hasta mostrarlo, así que se descarta la superficie para
+        /// no enseñar un borde viejo al reaparecer.
+        /// </summary>
+        private void InvalidateCachedBorder()
+        {
+            _lastWidth = 0;
+            _lastHeight = 0;
+            _lastRadius = -1;
+            _lastScale = 0f;
+            _lastBackdrop = FormBackdropType.None;
+            _lastBackColorArgb = 0;
+            _overlayBitmapPushed = false;
+
+            if (_targetForm is { Visible: false } && _overlayWindow is { IsDisposed: false })
+                _overlayWindow.ClearSkiaBitmapForOverlay();
+        }
+
         private void UnsubscribeTargetForm()
         {
             if (_targetForm == null) return;
@@ -261,15 +313,36 @@ namespace FluentWinForms.Core
                 // 🔥 INYECCIÓN: Limpieza de motor Blur
                 _targetForm.Activated -= TargetForm_Activated;
                 _targetForm.Deactivate -= TargetForm_Deactivate;
-                _formHook?.ReleaseHandle();
+                _formHook?.Dispose();
                 _formHook = null;
-                ClearBlurBackdrop();
-                // El helper está atado al form anterior: no debe seguir
-                // enviando frames si el manager se reasigna.
+                // Cortar el worker ANTES de limpiar el backdrop: si el worker
+                // encola un frame en este hueco, se aplicaría al form nuevo
+                // después de la reasignación. El orden Stop → sink es el que
+                // documenta Direct2DBlurHelper.
                 _d2dBlurHelper?.Stop();
+                _d2dBlurHelper?.SetBackdropSink(null);
+                ClearBlurBackdrop();
                 SafeDispose(ref _d2dBlurHelper);
             }
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"UnsubscribeTargetForm: {ex.Message}"); }
+
+            // Fuera del try: aunque falle una desuscripción, el material nativo
+            // (Acrylic incluido) debe retirarse del form anterior. El Blur ya
+            // lo hace ClearBlurBackdrop; esto cubre accent + márgenes + backdrop.
+            if (_appliedMaterial != AppliedMaterial.None)
+            {
+                try { DisableNativeBlur(); } catch { }
+            }
+
+            // Fuera del try: aunque falle una desuscripción, el overlay y las
+            // cachés deben quedar limpios antes de asignar el form nuevo.
+            DisposeOverlay();
+            _lastWidth = 0;
+            _lastHeight = 0;
+            _lastRadius = -1;
+            _lastScale = 0f;
+            _lastBackdrop = FormBackdropType.None;
+            _lastBackColorArgb = 0;
         }
 
         [Category("Modern Form")]
@@ -278,6 +351,7 @@ namespace FluentWinForms.Core
             get => _targetForm;
             set
             {
+                if (_disposed) return;
                 UnsubscribeTargetForm();
                 _targetForm = value;
                 // El fondo original se captura en UpdateFormBackground, cuando
@@ -322,8 +396,9 @@ namespace FluentWinForms.Core
                     _targetForm.HandleCreated += TargetForm_HandleCreated;
                     if (_targetForm.IsHandleCreated)
                     {
-                        _overlayWindow?.Show();
                         ApplyModernEffects();
+                        InvalidateCachedBorder();
+                        _targetForm.Invalidate();
                     }
                 }
             }
@@ -352,7 +427,13 @@ namespace FluentWinForms.Core
         public Color BorderColor
         {
             get => _borderColor;
-            set { _borderColor = value; _targetForm?.Invalidate(); }
+            set
+            {
+                _borderColor = value;
+                InvalidateCachedBorder();
+                if (DesignMode) _targetForm?.Refresh();
+                else _targetForm?.Invalidate();
+            }
         }
 
         private float _borderThickness = 0f;
@@ -360,7 +441,13 @@ namespace FluentWinForms.Core
         public float BorderThickness
         {
             get => _borderThickness;
-            set { _borderThickness = Math.Max(0, value); _targetForm?.Invalidate(); }
+            set
+            {
+                _borderThickness = Math.Max(0, value);
+                InvalidateCachedBorder();
+                if (DesignMode) _targetForm?.Refresh();
+                else _targetForm?.Invalidate();
+            }
         }
 
         [Category("Modern Form - Visuals")]
@@ -387,6 +474,7 @@ namespace FluentWinForms.Core
                 // y el HWND vuelve a expandirse para dibujar el halo completo.
                 if (wasNone != isNone)
                     ModernGlowOverlay.Refresh(_targetForm);
+                InvalidateCachedBorder();
                 if (DesignMode)
                 {
                     _targetForm?.Refresh();
@@ -413,19 +501,11 @@ namespace FluentWinForms.Core
             get => _borderRadius;
             set
             {
-                if (_targetForm == null)
-                {
-                    _borderRadius = Math.Max(0, value);
-                }
-                else
-                {
-                    int w = Math.Max(1, _targetForm.Width);
-                    int h = Math.Max(1, _targetForm.Height);
-                    int maxLogical = (Math.Min(w, h) / 2) - 2;
-                    maxLogical = Math.Max(0, maxLogical);
-                    _borderRadius = Math.Max(0, Math.Min(value, maxLogical));
-                }
-
+                // El radio se guarda tal cual: el recorte a la ventana se hace
+                // al dibujar (GetEffectiveBorderRadius). Antes se mutaba aquí
+                // y el valor del diseñador se perdía para siempre.
+                _borderRadius = Math.Max(0, value);
+                InvalidateCachedBorder();
                 ApplyCustomRegion();
                 if (DesignMode) _targetForm?.Refresh();
                 else _targetForm?.Invalidate();
@@ -444,6 +524,13 @@ namespace FluentWinForms.Core
         private bool _moveWatchdogActive;
         private bool _moveWatchdogArmed;
         private bool _inMoveLoop;
+
+        // Material nativo realmente aplicado al HWND. Permite retirarlo al
+        // cambiar de backdrop: antes solo se limpiaba el Blur nativo, así que
+        // Acrylic→None dejaba accent + márgenes extendidos pegados y
+        // Acrylic→Blur custom arrancaba el motor GPU encima del acrylic.
+        private enum AppliedMaterial { None, Blur, Acrylic }
+        private AppliedMaterial _appliedMaterial = AppliedMaterial.None;
 
         // Blur nativo de DWM en Win11: se aplica al entrar en BackdropType.Blur
         // y se mantiene siempre (no solo al arrastrar). DWM compone el blur del
@@ -652,25 +739,46 @@ namespace FluentWinForms.Core
         private void TargetForm_HandleCreated(object? sender, EventArgs e)
         {
             if (_targetForm == null || _targetForm.IsDisposed) return;
-            if (_overlayWindow is { IsDisposed: false }) _overlayWindow.Show();
+            // El HWND del overlay muere con el del owner y su superficie
+            // layered se pierde: invalidar fuerza a reconstruir y reempujar el
+            // borde en el siguiente paint (también si el form estaba oculto).
+            InvalidateCachedBorder();
             ApplyModernEffects();
+            _targetForm.Invalidate();
         }
 
         private void TargetForm_Paint_Hybrid(object? sender, PaintEventArgs e)
         {
-            if (_targetForm == null || _borderRadius <= 0) return;
+            if (_targetForm == null) return;
+
+            // En el diseñador no hay overlay ni motor Skia: se dibuja una guía
+            // GDI+ con el radio configurado para que el valor se vea mientras
+            // se edita la propiedad. En runtime sigue mandando Skia.
+            if (DesignMode)
+            {
+                PaintDesignerBorderPreview(e.Graphics);
+                return;
+            }
+
             bool isWin11 = WindowsVersionHelper.IsWindows11OrGreater();
 
-            if (isWin11 && _backdropType == FormBackdropType.Acrylic && _borderThickness <= 0) return;
+            // ¿Hay algo real que dibujar? El borde si hay grosor; el trazo de
+            // suavizado solo en None y Acrylic pre-Win11. En Blur manda DWM y
+            // en Acrylic Win11 también.
+            bool needsBorder = _borderThickness > 0;
+            bool needsRoundingStroke = _borderRadius > 0 &&
+                (_backdropType == FormBackdropType.None ||
+                 (_backdropType == FormBackdropType.Acrylic && !isWin11));
 
-            // En Blur el backdrop cubre toda la ventana y sin borde no hay nada
-            // que dibujar: evitar el blit de una capa 100% transparente ahorra
-            // ~20 ms por repintado (medido).
-            if (_backdropType == FormBackdropType.Blur && _borderThickness <= 0 &&
-                (_overlayWindow == null || _overlayWindow.IsDisposed))
+            if (!needsBorder && !needsRoundingStroke)
+            {
+                // Sin borde que pintar hay que vaciar el overlay: su superficie
+                // conserva el último bitmap compuesto. Sin esto, quitar el
+                // grosor dejaba el borde anterior pegado hasta el próximo
+                // rebuild (BorderRadius = 0 ya no implica "sin borde").
+                ClearPushedBorder();
                 return;
-            // Sin GDI: el diseñador ya no previsualiza el borde (solo Skia en runtime).
-            if (DesignMode) return;
+            }
 
             // Borde SOLO Skia. Sin fallback GDI: un fallo se registra y el
             // borde se omite en ese frame (se reintenta en el próximo).
@@ -681,6 +789,72 @@ namespace FluentWinForms.Core
             }
         }
 
+        /// <summary>
+        /// Guía de tiempo de diseño: contorno redondeado con el radio y el
+        /// grosor configurados. Con grosor 0 se muestra punteado para no
+        /// confundirlo con un borde real. No se usa en runtime.
+        /// </summary>
+        private void PaintDesignerBorderPreview(Graphics g)
+        {
+            Form? form = _targetForm;
+            if (form == null) return;
+
+            int w = form.Width;
+            int h = form.Height;
+            if (w <= 2 || h <= 2) return;
+
+            float thick = _borderThickness > 0 ? _borderThickness : 1.5f;
+            Color color = _borderThickness > 0 ? _borderColor : Color.DarkGray;
+            // El borde real suele ser semitransparente; para la guía se sube
+            // el alfa lo justo para que se vea sobre cualquier fondo.
+            if (color.A < 160) color = Color.FromArgb(160, color.R, color.G, color.B);
+
+            float scale = GetScaleFactor();
+            if (scale <= 0f) scale = 1f;
+            int radius = GetEffectiveBorderRadius(w, h);
+            float drawRadius = radius * scale;
+
+            float inset = thick / 2f;
+            var rect = new RectangleF(inset, inset, w - thick - 1f, h - thick - 1f);
+
+            GraphicsState state = g.Save();
+            try
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = CreateRoundedPath(rect, drawRadius))
+                using (var pen = new Pen(color, thick)
+                {
+                    DashStyle = _borderThickness > 0 ? DashStyle.Solid : DashStyle.Dash
+                })
+                {
+                    g.DrawPath(pen, path);
+                }
+            }
+            finally
+            {
+                g.Restore(state);
+            }
+        }
+
+        private static GraphicsPath CreateRoundedPath(RectangleF rect, float radius)
+        {
+            var path = new GraphicsPath();
+            float d = radius * 2f;
+            if (d <= 0f)
+            {
+                // Radio 0 también es información: rectángulo recto.
+                path.AddRectangle(rect);
+                return path;
+            }
+
+            path.AddArc(rect.X, rect.Y, d, d, 180f, 90f);
+            path.AddArc(rect.Right - d, rect.Y, d, d, 270f, 90f);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0f, 90f);
+            path.AddArc(rect.X, rect.Bottom - d, d, d, 90f, 90f);
+            path.CloseFigure();
+            return path;
+        }
+
         private SKBitmap? _skBorderBitmap;
         private Bitmap? _borderPresentationBitmap;
         private SKPaint? _skSharedPaint;
@@ -689,15 +863,33 @@ namespace FluentWinForms.Core
         private Color _lastColor;
         private float _lastThickness;
         private float _lastScale;
+        private FormBackdropType _lastBackdrop;
+        private int _lastBackColorArgb;
         private bool _overlayBitmapPushed;
 
+        /// <summary>
+        /// Escala física/lógica del form. `DeviceDpi` ya la conoce WinForms y
+        /// evita crear un HDC/Graphics en cada paint y en cada Resize.
+        /// </summary>
         private float GetScaleFactor()
         {
-            if (_targetForm == null) return 1f;
-            using (Graphics g = _targetForm.CreateGraphics())
+            Form? form = _targetForm;
+            if (form == null || form.IsDisposed) return 1f;
+            try
             {
-                return g.DpiX / 96f;
+                int dpi = form.DeviceDpi;
+                if (dpi > 0) return dpi / 96f;
             }
+            catch { }
+
+            try
+            {
+                using (Graphics g = form.CreateGraphics())
+                {
+                    return g.DpiX / 96f;
+                }
+            }
+            catch { return 1f; }
         }
 
         private void PaintSkiaSmoothing(Graphics g)
@@ -707,16 +899,28 @@ namespace FluentWinForms.Core
             int h = _targetForm.Height;
             if (w <= 0 || h <= 0) return;
             float scale = GetScaleFactor();
+            int logicalRadius = GetEffectiveBorderRadius(w, h);
             float actualThickness = _borderThickness > 0 ? _borderThickness : 0f;
             Color actualColor = _borderThickness > 0 ? _borderColor : Color.Transparent;
 
-            int scaledRadius = (int)Math.Round((double)(_borderRadius * scale));
+            int scaledRadius = (int)Math.Round((double)(logicalRadius * scale));
+            // El bitmap de presentación GDI solo existe sin overlay: exigirlo
+            // en la clave reconstruía el borde en cada paint con overlay vivo.
+            bool needsPresentation = DesignMode || _overlayWindow == null || _overlayWindow.IsDisposed;
             bool rebuilt = false;
-            if (_skBorderBitmap == null || _borderPresentationBitmap == null || _lastWidth != w || _lastHeight != h ||
-                _lastRadius != _borderRadius || _lastColor != actualColor || Math.Abs(_lastThickness - actualThickness) > 0.01f ||
-                Math.Abs(_lastScale - scale) > 0.001f)
+            if (_skBorderBitmap == null || (needsPresentation && _borderPresentationBitmap == null) ||
+                _lastWidth != w || _lastHeight != h ||
+                _lastRadius != logicalRadius || _lastColor != actualColor || Math.Abs(_lastThickness - actualThickness) > 0.01f ||
+                Math.Abs(_lastScale - scale) > 0.001f ||
+                _lastBackdrop != _backdropType || _lastBackColorArgb != _targetForm.BackColor.ToArgb())
             {
                 rebuilt = true;
+                _overlayBitmapPushed = false;
+                // El overlay no debe seguir leyendo un SKBitmap que se libera,
+                // pero ocultarlo en cada frame de resize provoca churn de
+                // ShowWindow: soltar la referencia sin ocultar es suficiente.
+                if (_overlayWindow is { IsDisposed: false })
+                    _overlayWindow.DetachSkiaBitmapForOverlay();
                 SafeDispose(ref _borderPresentationBitmap);
                 SafeDispose(ref _skBorderBitmap);
 
@@ -780,15 +984,17 @@ namespace FluentWinForms.Core
                     }
                 }
 
-                if (DesignMode || _overlayWindow == null || _overlayWindow.IsDisposed)
+                if (needsPresentation)
                 {
                     _borderPresentationBitmap = new Bitmap(w, h, _skBorderBitmap.RowBytes, System.Drawing.Imaging.PixelFormat.Format32bppPArgb, _skBorderBitmap.GetPixels());
                 }
 
                 _lastWidth = w;
-                _lastHeight = h; _lastRadius = _borderRadius;
+                _lastHeight = h; _lastRadius = logicalRadius;
                 _lastColor = actualColor; _lastThickness = actualThickness;
                 _lastScale = scale;
+                _lastBackdrop = _backdropType;
+                _lastBackColorArgb = _targetForm.BackColor.ToArgb();
             }
 
             if (!DesignMode && _overlayWindow != null && !_overlayWindow.IsDisposed)
@@ -897,14 +1103,9 @@ namespace FluentWinForms.Core
         {
             if (_targetForm != null)
             {
-                int w = Math.Max(1, _targetForm.Width);
-                int h = Math.Max(1, _targetForm.Height);
-                int maxLogical = (Math.Min(w, h) / 2) - 2;
-                maxLogical = Math.Max(0, maxLogical);
-                if (_borderRadius > maxLogical)
-                {
-                    _borderRadius = maxLogical;
-                }
+                // Un resize con el form oculto no genera paint: descartar la
+                // superficie para no mostrar el tamaño anterior al reaparecer.
+                if (!_targetForm.Visible) InvalidateCachedBorder();
 
                 // 🔥 INYECCIÓN: Suspender el BlurGPU si la ventana se minimiza
                 if (_d2dBlurHelper != null)
@@ -924,6 +1125,22 @@ namespace FluentWinForms.Core
             ApplyCustomRegion();
         }
         /// <summary>
+        /// Radio lógico que cabe de verdad en la ventana. Se calcula al vuelo
+        /// y nunca modifica `_borderRadius`, así que achicar la ventana no
+        /// destruye el valor configurado en el diseñador.
+        /// </summary>
+        private int GetEffectiveBorderRadius(int width, int height)
+        {
+            // Width/Height llegan en píxeles físicos y `_borderRadius` es
+            // lógico: el límite hay que calcularlo en unidades lógicas o a
+            // 150 % el radio se saldría del área.
+            float scale = GetScaleFactor();
+            if (scale <= 0f) scale = 1f;
+            int maxLogical = (int)(Math.Min(Math.Max(1, width), Math.Max(1, height)) / scale / 2f) - 2;
+            return Math.Min(Math.Max(0, _borderRadius), Math.Max(0, maxLogical));
+        }
+
+        /// <summary>
         /// Preferencia de esquinas de DWM en Win11. En Blur/Acrylic no hay
         /// región GDI y manda DWM; en None la región ya dibuja el radio, así
         /// que DWM queda recto para no redondear dos veces. BorderRadius = 0
@@ -938,7 +1155,8 @@ namespace FluentWinForms.Core
 
             try
             {
-                int cornerPref = (_borderRadius > 0 && _backdropType != FormBackdropType.None)
+                int radius = GetEffectiveBorderRadius(form.Width, form.Height);
+                int cornerPref = (radius > 0 && _backdropType != FormBackdropType.None)
                     ? NativeMethods.DWMWCP_ROUND
                     : NativeMethods.DWMWCP_DONOTROUND;
                 NativeMethods.DwmSetWindowAttribute(
@@ -961,19 +1179,43 @@ namespace FluentWinForms.Core
                 return;
             }
 
-            if (_borderRadius > 0)
+            int radius = GetEffectiveBorderRadius(_targetForm.Width, _targetForm.Height);
+            if (radius > 0)
             {
                 try
                 {
                     float scale = GetScaleFactor();
-                    int physRadius = (int)Math.Round((double)(_borderRadius * scale));
+                    int physRadius = (int)Math.Round((double)(radius * scale));
 
                     int inset = (_backdropType == FormBackdropType.None) ? 2 : 0;
                     int gdiRadius = Math.Max(1, physRadius - inset);
                     int diameter = gdiRadius * 2;
-                    IntPtr ptr = NativeMethods.CreateRoundRectRgn(inset, inset, _targetForm.Width - inset + 1, _targetForm.Height - inset + 1, diameter, diameter);
-                    _targetForm.Region = Region.FromHrgn(ptr);
-                    NativeMethods.DeleteObject(ptr);
+                    IntPtr ptr = IntPtr.Zero;
+                    Region? region = null;
+                    try
+                    {
+                        ptr = NativeMethods.CreateRoundRectRgn(inset, inset, _targetForm.Width - inset + 1, _targetForm.Height - inset + 1, diameter, diameter);
+                        region = Region.FromHrgn(ptr);
+                        _targetForm.Region = region;
+                        // La región pasa a ser propiedad del control: no
+                        // liberarla aquí.
+                        region = null;
+                    }
+                    finally
+                    {
+                        // Si algo lanza, ni el HRGN ni la Region recién creada
+                        // deben perderse. Si el setter ya la guardó (p. ej. el
+                        // throw vino de RegionChanged), es propiedad del control:
+                        // disponerla dejaría form.Region en un objeto muerto.
+                        if (ptr != IntPtr.Zero) NativeMethods.DeleteObject(ptr);
+                        if (region != null)
+                        {
+                            bool stored = false;
+                            try { stored = ReferenceEquals(_targetForm.Region, region); }
+                            catch { }
+                            if (!stored) region.Dispose();
+                        }
+                    }
                 }
                 catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"ApplyCustomRegion: {ex.Message}"); }
             }
@@ -1048,12 +1290,17 @@ namespace FluentWinForms.Core
         }
 
         /// <summary>
-        /// Retira el material nativo de DWM. La imagen de fondo del usuario se
-        /// conserva en `_savedBackgroundImage`: se devuelve al salir de Blur
-        /// (nativo o custom) o se descarta si el usuario puso otra.
+        /// Retira el material nativo de DWM (Blur o Acrylic): accent policy,
+        /// márgenes extendidos y SYSTEMBACKDROP_TYPE. La imagen de fondo del
+        /// usuario se conserva en `_savedBackgroundImage`: se devuelve al
+        /// salir de Blur (nativo o custom) o se descarta si el usuario puso
+        /// otra.
         /// </summary>
         private void DisableNativeBlur()
         {
+            _nativeBlurActive = false;
+            _appliedMaterial = AppliedMaterial.None;
+
             Form? form = _targetForm;
             if (form == null || DesignMode) return;
 
@@ -1213,10 +1460,13 @@ namespace FluentWinForms.Core
                 {
                     _fakeDpiScheduled = true;
                     var timer = new System.Windows.Forms.Timer { Interval = 2500 };
+                    _fakeDpiTimer = timer;
                     timer.Tick += (s, e) =>
                     {
                         timer.Stop();
                         timer.Dispose();
+                        if (ReferenceEquals(_fakeDpiTimer, timer)) _fakeDpiTimer = null;
+                        if (_disposed) return;
                         HandleDpiChange(_targetForm?.DeviceDpi ?? 96, fakeDpi);
                     };
                     timer.Start();
@@ -1227,19 +1477,31 @@ namespace FluentWinForms.Core
 
         public void ApplyModernEffects()
         {
-            if (_targetForm == null || !_targetForm.IsHandleCreated || DesignMode) return;
+            if (_disposed || _targetForm == null || !_targetForm.IsHandleCreated || DesignMode) return;
             ApplyDiagnosticOverrides();
             bool isWin11 = WindowsVersionHelper.IsWindows11OrGreater();
             bool isWin10 = WindowsVersionHelper.IsWindows10OrGreater();
 
-            // Si venimos del blur nativo y el backdrop ya no es Blur, retirar
-            // el material de DWM antes de aplicar None/Acrylic.
-            if (_backdropType != FormBackdropType.Blur && _nativeBlurActive)
+            // Retirar el material nativo que ya no corresponde al backdrop
+            // actual: accent policy, márgenes extendidos y SYSTEMBACKDROP_TYPE.
+            // Antes solo se limpiaba el Blur nativo, así que Acrylic→None dejaba
+            // el tinte pegado y Acrylic→Blur custom montaba el motor GPU encima
+            // del material de DWM.
+            AppliedMaterial wantedMaterial = _backdropType == FormBackdropType.Blur
+                ? AppliedMaterial.Blur
+                : _backdropType == FormBackdropType.Acrylic
+                    ? AppliedMaterial.Acrylic
+                    : AppliedMaterial.None;
+
+            if (_appliedMaterial != AppliedMaterial.None && _appliedMaterial != wantedMaterial)
             {
-                _nativeBlurActive = false;
+                bool wasNativeBlur = _nativeBlurActive;
                 DisableNativeBlur();
-                RestoreControlsTransparency();
-                RestoreUserBackgroundImage();
+                if (wasNativeBlur)
+                {
+                    RestoreControlsTransparency();
+                    RestoreUserBackgroundImage();
+                }
             }
 
             _targetForm.Paint -= TargetForm_PaintDesktopAcrylic;
@@ -1272,6 +1534,7 @@ namespace FluentWinForms.Core
                         int backdropValue = 3;
                         NativeMethods.DwmSetWindowAttribute(_targetForm.Handle, NativeMethods.DWMWA_SYSTEMBACKDROP_TYPE, ref backdropValue, Marshal.SizeOf(typeof(int)));
                         ApplyCustomRegion();
+                        _appliedMaterial = AppliedMaterial.Acrylic;
                     }
                     catch { }
                 }
@@ -1279,6 +1542,7 @@ namespace FluentWinForms.Core
                 {
                     EnableAcrylic();
                     ApplyCustomRegion();
+                    _appliedMaterial = AppliedMaterial.Acrylic;
                 }
                 else
                 {
@@ -1295,6 +1559,7 @@ namespace FluentWinForms.Core
 
                 if (useNative)
                 {
+                    _appliedMaterial = AppliedMaterial.Blur;
                     // Guardar cualquier imagen del usuario antes de retirarla.
                     // Si puso una nueva estando en nativo, pasa a ser la que se
                     // restaura al salir (solo si no la volvió a cambiar).
@@ -1441,11 +1706,7 @@ namespace FluentWinForms.Core
         {
             try
             {
-                _lastWidth = 0;
-                _lastHeight = 0;
-                _lastRadius = -1;
-                _lastScale = 0f;
-                _overlayBitmapPushed = false;
+                InvalidateCachedBorder();
 
                 _d2dBlurHelper?.NotifyDpiChanged();
                 ApplyModernEffects();
@@ -1945,6 +2206,11 @@ namespace FluentWinForms.Core
                     _dragControl.MouseDown -= AutoDrag_MouseDown;
                 }
 
+                // El overlay referencia el SKBitmap del borde: liberarlo antes
+                // de la caché evita que un RefreshLayer encolado lea memoria
+                // nativa ya dispuesta.
+                DisposeOverlay();
+
                 SafeDispose(ref _skSharedPaint);
                 SafeDispose(ref _borderPresentationBitmap);
                 SafeDispose(ref _skBorderBitmap);
@@ -1958,23 +2224,16 @@ namespace FluentWinForms.Core
                 // antes de destruir el helper para no filtrar el buffer.
                 DropPendingBlurFrame();
 
-                // Si el manager muere con el blur nativo activo, no dejar el
-                // material de DWM pegado en un form que sigue vivo.
-                if (_nativeBlurActive)
+                // Si el manager muere con material nativo activo (Blur o
+                // Acrylic), no dejarlo pegado en un form que sigue vivo.
+                if (_nativeBlurActive || _appliedMaterial != AppliedMaterial.None)
                 {
-                    _nativeBlurActive = false;
                     DisableNativeBlur();
                 }
 
                 // 🗑️ APAGANDO Y DESCONECTANDO EL MOTOR GPU
                 _d2dBlurHelper?.Dispose();
                 _d2dBlurHelper = null;
-
-                if (_overlayWindow != null && !_overlayWindow.IsDisposed)
-                {
-                    _overlayWindow.Dispose();
-                    _overlayWindow = null;
-                }
 
                 if (_moveWatchdogTimer != null)
                 {
@@ -1983,15 +2242,24 @@ namespace FluentWinForms.Core
                     _moveWatchdogTimer = null;
                 }
 
+                if (_fakeDpiTimer != null)
+                {
+                    _fakeDpiTimer.Stop();
+                    _fakeDpiTimer.Dispose();
+                    _fakeDpiTimer = null;
+                }
+
+                _targetForm = null;
                 GC.SuppressFinalize(this);
             }
             base.Dispose(disposing);
         }
 
         // 🔥 INYECCIÓN: Interceptor de Mensajes del Sistema (Zero-Lag)
-        private class FormMessageHook : NativeWindow
+        private class FormMessageHook : NativeWindow, IDisposable
         {
             private readonly ModernFormManager _manager;
+            private Form? _form;
             private const int WM_DISPLAYCHANGE = 0x007E;
             private const int WM_SIZING = 0x0214;
             private const int WM_MOVING = 0x0216;
@@ -2001,9 +2269,37 @@ namespace FluentWinForms.Core
             public FormMessageHook(Form form, ModernFormManager manager)
             {
                 _manager = manager;
-                form.HandleCreated += (s, e) => AssignHandle(form.Handle);
-                form.HandleDestroyed += (s, e) => ReleaseHandle();
+                _form = form;
+                form.HandleCreated += OnFormHandleCreated;
+                form.HandleDestroyed += OnFormHandleDestroyed;
                 if (form.IsHandleCreated) AssignHandle(form.Handle);
+            }
+
+            private void OnFormHandleCreated(object? sender, EventArgs e)
+            {
+                Form? form = _form;
+                if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+                try { AssignHandle(form.Handle); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"FormMessageHook.AssignHandle: {ex.Message}"); }
+            }
+
+            private void OnFormHandleDestroyed(object? sender, EventArgs e) => ReleaseHandle();
+
+            /// <summary>
+            /// Suelta el HWND y las suscripciones al form. Sin esto, un
+            /// HandleCreated posterior volvía a enganchar el hook muerto y
+            /// mantenía vivo al manager tras Dispose o reasignación.
+            /// </summary>
+            public void Dispose()
+            {
+                Form? form = _form;
+                _form = null;
+                if (form != null)
+                {
+                    try { form.HandleCreated -= OnFormHandleCreated; } catch { }
+                    try { form.HandleDestroyed -= OnFormHandleDestroyed; } catch { }
+                }
+                ReleaseHandle();
             }
 
             protected override void WndProc(ref Message m)
@@ -2108,17 +2404,60 @@ namespace FluentWinForms.Core
             this.ShowInTaskbar = false;
             this.StartPosition = FormStartPosition.Manual;
             this.AutoScaleMode = AutoScaleMode.None;
-            _owner.LocationChanged += (s, e) => UpdateLocation();
-            _owner.SizeChanged += (s, e) => UpdateSize();
+            // Handlers con nombre: las lambdas anónimas dejaban al owner
+            // reteniendo el overlay aunque el manager lo liberase.
+            _owner.LocationChanged += OnOwnerLocationChanged;
+            _owner.SizeChanged += OnOwnerSizeChanged;
             // Cambio de DPI: el overlay no se autoescala (AutoScaleMode.None),
             // así que hay que resincronizar bounds con el owner. El bitmap nuevo
             // lo empuja el manager al reconstruir el borde.
-            _owner.DpiChanged += (s, e) => { UpdateLocation(); UpdateSize(); };
-            _owner.VisibleChanged += (s, e) => { if (!_owner.IsDisposed) this.Visible = _owner.Visible; };
+            _owner.DpiChanged += OnOwnerDpiChanged;
+            _owner.VisibleChanged += OnOwnerVisibleChanged;
             // 🔥 FIX FANTASMA: destruir el overlay cuando el owner muere
-            _owner.FormClosed += (s, e) => { if (!this.IsDisposed) this.Dispose(); };
-            _owner.Disposed += (s, e) => { if (!this.IsDisposed) this.Dispose(); };
+            _owner.FormClosed += OnOwnerFormClosed;
+            _owner.Disposed += OnOwnerDisposed;
             this.Owner = _owner;
+        }
+
+        private void OnOwnerLocationChanged(object? sender, EventArgs e) => UpdateLocation();
+
+        private void OnOwnerSizeChanged(object? sender, EventArgs e) => UpdateSize();
+
+        private void OnOwnerDpiChanged(object? sender, DpiChangedEventArgs e)
+        {
+            UpdateLocation();
+            UpdateSize();
+        }
+
+        private void OnOwnerVisibleChanged(object? sender, EventArgs e)
+        {
+            if (!_owner.IsDisposed)
+                this.Visible = _owner.Visible && _skBorderBitmapCache != null;
+        }
+
+        private void OnOwnerFormClosed(object? sender, FormClosedEventArgs e) => Dispose();
+
+        private void OnOwnerDisposed(object? sender, EventArgs e) => Dispose();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try
+                {
+                    _owner.LocationChanged -= OnOwnerLocationChanged;
+                    _owner.SizeChanged -= OnOwnerSizeChanged;
+                    _owner.DpiChanged -= OnOwnerDpiChanged;
+                    _owner.VisibleChanged -= OnOwnerVisibleChanged;
+                    _owner.FormClosed -= OnOwnerFormClosed;
+                    _owner.Disposed -= OnOwnerDisposed;
+                }
+                catch { }
+                // La caché apunta a un SKBitmap del manager: el manager la
+                // vuelve a empujar al reconstruir el borde.
+                _skBorderBitmapCache = null;
+            }
+            base.Dispose(disposing);
         }
 
         private void UpdateLocation()
@@ -2148,15 +2487,43 @@ namespace FluentWinForms.Core
         public void SetSkiaBitmapForOverlay(SKBitmap sk)
         {
             _skBorderBitmapCache = sk;
-            RequestRefresh();
+            // Este bitmap se empuja solo cuando el borde se reconstruye. El
+            // throttle podía descartar justo ese refresco y dejar el overlay
+            // con el frame anterior; aquí siempre debe llegar.
+            RequestRefresh(force: true);
+            // Si el borde vuelve tras haberse ocultado, mostrar ya con la
+            // superficie nueva compuesta (evita el flash del frame viejo).
+            if (!this.IsDisposed && _owner.Visible && !this.Visible)
+                this.Visible = true;
         }
 
-        private void RequestRefresh()
+        /// <summary>
+        /// Suelta la referencia al bitmap del manager sin ocultar la ventana.
+        /// Se usa durante un rebuild (resize/DPI), donde ocultar y volver a
+        /// mostrar en cada frame provocaría churn de ShowWindow.
+        /// </summary>
+        public void DetachSkiaBitmapForOverlay()
+        {
+            _skBorderBitmapCache = null;
+        }
+
+        /// <summary>
+        /// Suelta la referencia al bitmap del manager y oculta la ventana: el
+        /// layered window conserva el último contenido aunque la caché sea null.
+        /// </summary>
+        public void ClearSkiaBitmapForOverlay()
+        {
+            DetachSkiaBitmapForOverlay();
+            if (!this.IsDisposed && this.Visible)
+                this.Visible = false;
+        }
+
+        private void RequestRefresh(bool force = false)
         {
             lock (_refreshLock)
             {
                 int now = Environment.TickCount;
-                if (now - _lastRefreshMs < MinRefreshMs) return;
+                if (!force && now - _lastRefreshMs < MinRefreshMs) return;
                 _lastRefreshMs = now;
             }
             if (this.IsDisposed) return;
