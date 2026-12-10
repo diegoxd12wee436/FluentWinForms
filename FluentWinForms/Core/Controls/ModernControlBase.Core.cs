@@ -489,6 +489,7 @@ namespace FluentWinForms.Core
                 SafeDispose(ref _sharedFont);
                 SafeDispose(ref _sharedBadgeFont);
                 SafeDispose(ref _sharedPath);
+                _sharedRoundRect.Dispose();
                 SafeDispose(ref _cachedBaseGradientShader);
                 SafeDispose(ref _presentationBitmap);
                 SafeDispose(ref _skCanvas);

@@ -240,6 +240,9 @@ namespace FluentWinForms.Custom_Buttons
         private Bitmap? _bgCache;
         private SKBitmap? _acrylicCache;
         private SKImage? _acrylicCacheImage;
+        // El swap de la imagen ocurre en el hilo de captura y el paint la lee
+        // en el hilo UI: el lock evita dispose-use durante DrawImage.
+        private readonly object _acrylicImageLock = new();
         private SKBitmap? _acrylicStagingBitmap; // 🔥 INYECCIÓN 3: Buffer Ping-Pong (elimina SKBitmap.Copy())
         private bool _cacheDirty = true;
         private bool _isCapturingBackdrop = false; // Control de asincronía para Acrylic
@@ -457,32 +460,37 @@ namespace FluentWinForms.Custom_Buttons
                             {
                                 var info = new SKImageInfo(newAcrylic.Width, newAcrylic.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
 
-                                // 🔥 INYECCIÓN 3: Reusar staging buffer — cero allocations por frame
-                                if (_acrylicStagingBitmap == null ||
-                                    _acrylicStagingBitmap.Width != newAcrylic.Width ||
-                                    _acrylicStagingBitmap.Height != newAcrylic.Height)
+                                // El lock cubre los bitmaps compartidos con el hilo UI:
+                                // ClearCaches puede disponerlos mientras esta captura corre.
+                                lock (_acrylicImageLock)
                                 {
-                                    _acrylicStagingBitmap?.Dispose();
-                                    _acrylicStagingBitmap = new SKBitmap(info);
+                                    // 🔥 INYECCIÓN 3: Reusar staging buffer — cero allocations por frame
+                                    if (_acrylicStagingBitmap == null ||
+                                        _acrylicStagingBitmap.Width != newAcrylic.Width ||
+                                        _acrylicStagingBitmap.Height != newAcrylic.Height)
+                                    {
+                                        _acrylicStagingBitmap?.Dispose();
+                                        _acrylicStagingBitmap = new SKBitmap(info);
+                                    }
+
+                                    bmpData = newAcrylic.LockBits(
+                                        new Rectangle(0, 0, newAcrylic.Width, newAcrylic.Height),
+                                        ImageLockMode.ReadOnly,
+                                        PixelFormat.Format32bppPArgb);
+
+                                    // 🔥 INYECCIÓN 2: CopyMemory — misma velocidad que unsafe, sin flags antivirus
+                                    RtlMoveMemory(
+                                        _acrylicStagingBitmap.GetPixels(),
+                                        bmpData.Scan0,
+                                        new UIntPtr((uint)_acrylicStagingBitmap.ByteCount)
+                                    );
+                                    // 🔥 INYECCIÓN 3: Swap Ping-Pong atómico — cero bloqueos
+                                    _acrylicStagingBitmap = Interlocked.Exchange(ref _acrylicCache, _acrylicStagingBitmap);
+
+                                    // Imagen compañera para DrawImage — se reconstruye solo cuando el capture async completa (no por frame)
+                                    var newAcrylicImage = _acrylicCache != null ? SKImage.FromBitmap(_acrylicCache) : null;
+                                    Interlocked.Exchange(ref _acrylicCacheImage, newAcrylicImage)?.Dispose();
                                 }
-
-                                bmpData = newAcrylic.LockBits(
-                                    new Rectangle(0, 0, newAcrylic.Width, newAcrylic.Height),
-                                    ImageLockMode.ReadOnly,
-                                    PixelFormat.Format32bppPArgb);
-
-                                // 🔥 INYECCIÓN 2: CopyMemory — misma velocidad que unsafe, sin flags antivirus
-                                RtlMoveMemory(
-                                    _acrylicStagingBitmap.GetPixels(),
-                                    bmpData.Scan0,
-                                    new UIntPtr((uint)_acrylicStagingBitmap.ByteCount)
-                                );                                
-                                // 🔥 INYECCIÓN 3: Swap Ping-Pong atómico — cero bloqueos
-                                _acrylicStagingBitmap = Interlocked.Exchange(ref _acrylicCache, _acrylicStagingBitmap);
-
-                                // Imagen compañera para DrawImage — se reconstruye solo cuando el capture async completa (no por frame)
-                                var newAcrylicImage = _acrylicCache != null ? SKImage.FromBitmap(_acrylicCache) : null;
-                                Interlocked.Exchange(ref _acrylicCacheImage, newAcrylicImage)?.Dispose();
                             }
                             finally
                             {
@@ -553,8 +561,12 @@ namespace FluentWinForms.Custom_Buttons
                 canvas.ClipPath(_skPath, SKClipOperation.Intersect, true);
 
                 // Ya no necesitamos aplicar Skia ImageFilter Blur. CaptureBackdropAsync lo hizo gratis
-                if (_acrylicCacheImage != null)
-                    canvas.DrawImage(_acrylicCacheImage, new SKRect(0, 0, this.Width, this.Height), SKSamplingOptions.Default);
+                lock (_acrylicImageLock)
+                {
+                    if (_acrylicCacheImage != null)
+                        canvas.DrawImage(_acrylicCacheImage, new SKRect(0, 0, this.Width, this.Height),
+                            new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None));
+                }
 
                 _skAcrylicTintPaint ??= new SKPaint { Style = SKPaintStyle.Fill, Color = SKColors.White.WithAlpha(40), IsAntialias = true };
                 canvas.DrawRect(rect, _skAcrylicTintPaint);
@@ -817,9 +829,14 @@ namespace FluentWinForms.Custom_Buttons
         private new void ClearCaches()
         {
             try { if (_bgCache != null) { try { AcrylicHelper.BitmapPool.Return(_bgCache); } catch { _bgCache.Dispose(); } _bgCache = null; } } catch { }
-            try { _acrylicCache?.Dispose(); _acrylicCache = null; } catch { }
-            try { _acrylicCacheImage?.Dispose(); _acrylicCacheImage = null; } catch { }
-            try { _acrylicStagingBitmap?.Dispose(); _acrylicStagingBitmap = null; } catch { } // 🔥 INYECCIÓN 3: Limpiar staging buffer
+            // Mismo lock que la captura: si una captura está en curso, espera a
+            // que termine de copiar antes de liberar los buffers compartidos.
+            lock (_acrylicImageLock)
+            {
+                try { _acrylicCache?.Dispose(); _acrylicCache = null; } catch { }
+                try { _acrylicCacheImage?.Dispose(); _acrylicCacheImage = null; } catch { }
+                try { _acrylicStagingBitmap?.Dispose(); _acrylicStagingBitmap = null; } catch { } // 🔥 INYECCIÓN 3: Limpiar staging buffer
+            }
             try { _skThumbShadowPaint?.Dispose(); _skThumbShadowPaint = null; } catch { }
             try { _skThumbMaskFilter?.Dispose(); _skThumbMaskFilter = null; } catch { }
             try { _skAcrylicTintPaint?.Dispose(); _skAcrylicTintPaint = null; } catch { }

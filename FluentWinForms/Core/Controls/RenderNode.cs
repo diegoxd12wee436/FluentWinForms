@@ -130,7 +130,7 @@ namespace FluentWinForms.Core
         [Browsable(false)] internal float _lastShadowImagePadTop;
         [Browsable(false)] internal float _lastShadowRectWidth = -1f;
         [Browsable(false)] internal float _lastShadowRectHeight = -1f;
-        [Browsable(false)] internal float _lastShadowCorner = -1f;
+        [Browsable(false)] internal CornerRadii _lastShadowCorners = new CornerRadii(-1f);
         [Browsable(false)] internal SKImage? _cachedContentImage;
         [Browsable(false)] internal Image? _lastContentImageRef;
         [Browsable(false)] internal SKPaint? _cachedAcrylicTintPaint;
@@ -140,22 +140,23 @@ namespace FluentWinForms.Core
         // Ripple: paint y clip reutilizados (antes se creaban por frame).
         [Browsable(false)] internal SKPath? _cachedSweepClip;
         [Browsable(false)] internal SKRect _lastSweepClipRect;
-        [Browsable(false)] internal float _lastSweepClipCorner = -1f;
+        [Browsable(false)] internal CornerRadii _lastSweepClipCorners = new CornerRadii(-1f);
         [Browsable(false)] internal SKPath? _cachedChildrenClip;
         [Browsable(false)] internal SKRect _lastChildrenClipRect;
-        [Browsable(false)] internal float _lastChildrenClipCorner = -1f;
+        [Browsable(false)] internal CornerRadii _lastChildrenClipCorners = new CornerRadii(-1f);
         [Browsable(false)] internal SKPaint? _cachedRipplePaint;
         [Browsable(false)] internal SKPath? _cachedRippleClip;
         [Browsable(false)] internal SKRect _lastRippleClipRect;
-        [Browsable(false)] internal float _lastRippleClipCorner = -1f;
+        [Browsable(false)] internal CornerRadii _lastRippleClipCorners = new CornerRadii(-1f);
         [Browsable(false)] internal Color _lastGradientColor1 = Color.Empty;
         [Browsable(false)] internal Color _lastGradientColor2 = Color.Empty;
         [Browsable(false)] internal SKRect _lastGradientRect;
+        [Browsable(false)] internal float _lastGradientAngle = float.NaN;
         [Browsable(false)] internal SKPaint? _cachedAcrylicGlowPaint;
         [Browsable(false)] internal Color _lastAcrylicTintColor = Color.Empty;
         [Browsable(false)] internal SKPath? _cachedAcrylicClipPath;
         [Browsable(false)] internal SKRect _lastAcrylicRect;
-        [Browsable(false)] internal float _lastAcrylicCorner = -1f;
+        [Browsable(false)] internal CornerRadii _lastAcrylicCorners = new CornerRadii(-1f);
         [Browsable(false)] internal SKImageFilter? _cachedFilterImageFilter;
         [Browsable(false)] internal SKColorFilter? _cachedFilterColorFilterOnly;
         [Browsable(false)] internal float _lastFilterBlur = -1f;

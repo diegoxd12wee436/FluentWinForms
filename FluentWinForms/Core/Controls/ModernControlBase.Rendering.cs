@@ -24,6 +24,136 @@ namespace FluentWinForms.Core
         private SKRect _lastFillRect;
         private float _lastFillInnerRadius = -1f;
 
+        private const float CornerEpsilon = 0.01f;
+
+        // Reutilizados para las esquinas por lado: el render corre en el hilo
+        // UI y estas llamadas no se anidan, así que no hace falta allocar por
+        // frame (SKRoundRect + SKPoint[4] en fondo, borde y glow acrílico).
+        private readonly SKRoundRect _sharedRoundRect = new();
+        private readonly SKPoint[] _sharedCornerPoints = new SKPoint[4];
+
+        private static bool SameCorners(in CornerRadii a, in CornerRadii b) =>
+            MathF.Abs(a.TopLeft - b.TopLeft) <= CornerEpsilon &&
+            MathF.Abs(a.TopRight - b.TopRight) <= CornerEpsilon &&
+            MathF.Abs(a.BottomRight - b.BottomRight) <= CornerEpsilon &&
+            MathF.Abs(a.BottomLeft - b.BottomLeft) <= CornerEpsilon;
+
+        private static float SafeCorner(float value) =>
+            float.IsFinite(value) ? MathF.Max(0f, value) : 0f;
+
+        private static CornerRadii ClampCorners(in CornerRadii c) =>
+            new(SafeCorner(c.TopLeft),
+                SafeCorner(c.TopRight),
+                SafeCorner(c.BottomRight),
+                SafeCorner(c.BottomLeft));
+
+        private static bool HasAnyCorner(in CornerRadii c) =>
+            c.TopLeft > CornerEpsilon || c.TopRight > CornerEpsilon ||
+            c.BottomRight > CornerEpsilon || c.BottomLeft > CornerEpsilon;
+
+        private static bool IsUniformCorners(in CornerRadii c) =>
+            MathF.Abs(c.TopLeft - c.TopRight) <= CornerEpsilon &&
+            MathF.Abs(c.TopLeft - c.BottomRight) <= CornerEpsilon &&
+            MathF.Abs(c.TopLeft - c.BottomLeft) <= CornerEpsilon;
+
+        private static CornerRadii InsetCorners(in CornerRadii c, float amount) =>
+            new(Math.Max(0f, c.TopLeft - amount),
+                Math.Max(0f, c.TopRight - amount),
+                Math.Max(0f, c.BottomRight - amount),
+                Math.Max(0f, c.BottomLeft - amount));
+
+        private static SKRect InsetRect(SKRect r, float amount) =>
+            new(r.Left + amount, r.Top + amount, r.Right - amount, r.Bottom - amount);
+
+        private void SetSharedRoundRect(SKRect rect, in CornerRadii c)
+        {
+            _sharedCornerPoints[0] = new SKPoint(c.TopLeft, c.TopLeft);
+            _sharedCornerPoints[1] = new SKPoint(c.TopRight, c.TopRight);
+            _sharedCornerPoints[2] = new SKPoint(c.BottomRight, c.BottomRight);
+            _sharedCornerPoints[3] = new SKPoint(c.BottomLeft, c.BottomLeft);
+            _sharedRoundRect.SetRectRadii(rect, _sharedCornerPoints);
+        }
+
+        private void AddNodeRoundRect(SKPathBuilder builder, SKRect rect, in CornerRadii corners)
+        {
+            CornerRadii c = ClampCorners(corners);
+            if (!HasAnyCorner(c))
+            {
+                builder.AddRect(rect, SKPathDirection.Clockwise);
+                return;
+            }
+
+            if (IsUniformCorners(c))
+            {
+                builder.AddRoundRect(rect, c.TopLeft, c.TopLeft, SKPathDirection.Clockwise);
+                return;
+            }
+
+            SetSharedRoundRect(rect, c);
+            builder.AddRoundRect(_sharedRoundRect, SKPathDirection.Clockwise);
+        }
+
+        private void DrawNodeRoundRect(SKCanvas canvas, SKRect rect, in CornerRadii corners, SKPaint paint)
+        {
+            CornerRadii c = ClampCorners(corners);
+            if (!HasAnyCorner(c))
+            {
+                canvas.DrawRect(rect, paint);
+                return;
+            }
+
+            if (IsUniformCorners(c))
+            {
+                canvas.DrawRoundRect(rect, c.TopLeft, c.TopLeft, paint);
+                return;
+            }
+
+            SetSharedRoundRect(rect, c);
+            canvas.DrawRoundRect(_sharedRoundRect, paint);
+        }
+
+        /// <summary>
+        /// Puntos de un gradiente lineal con ángulo CSS (0 = abajo→arriba,
+        /// 90 = izquierda→derecha, 135 = diagonal superior-izquierda→inferior-derecha).
+        /// </summary>
+        private static void GetGradientPoints(SKRect rect, float angle, out SKPoint start, out SKPoint end)
+        {
+            if (!float.IsFinite(angle)) angle = 0f;
+
+            float rad = angle * (MathF.PI / 180f);
+            float dirX = MathF.Sin(rad);
+            float dirY = -MathF.Cos(rad);
+
+            // Longitud de la línea de gradiente según CSS Images: la diagonal
+            // del rect no es la métrica correcta. Con |W·sin|+|H·cos| los
+            // stops 0 y 1 caen exactamente en las esquinas de la dirección.
+            float length = MathF.Max(1f,
+                MathF.Abs(rect.Width * dirX) + MathF.Abs(rect.Height * dirY));
+
+            float cx = rect.MidX;
+            float cy = rect.MidY;
+            float halfX = dirX * length / 2f;
+            float halfY = dirY * length / 2f;
+
+            start = new SKPoint(cx - halfX, cy - halfY);
+            end = new SKPoint(cx + halfX, cy + halfY);
+        }
+
+        /// <summary>
+        /// Nearest (el valor por defecto de SkiaSharp) solo sirve para blits 1:1.
+        /// Para escalar se usa lineal al ampliar y Mitchell al reducir.
+        /// </summary>
+        private static SKSamplingOptions GetContentImageSampling(SKImage image, SKRect dest)
+        {
+            if (dest.Width <= 0f || dest.Height <= 0f || image.Width <= 0 || image.Height <= 0)
+                return SKSamplingOptions.Default;
+
+            if (dest.Width < image.Width - 0.5f || dest.Height < image.Height - 0.5f)
+                return new SKSamplingOptions(SKCubicResampler.Mitchell);
+
+            return new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
+        }
+
         // RUTA MAESTRA DE DIBUJADO
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -229,6 +359,7 @@ namespace FluentWinForms.Core
             Color currentIconColor = node.SvgTintColor;       // 🆕
             float currentTransX = node.TranslateX;        // 
             float currentTransY = node.TranslateY;        // 
+            CornerRadii corners = ClampCorners(node.Corners);
 
             // 2. INTERPOLACIÓN (LERP) PARA HOVER (Transición Suave)
             if (node.HoverProgress > 0)
@@ -345,17 +476,14 @@ namespace FluentWinForms.Core
                 SKRect sweepRect = new SKRect(0, 0, node.Layout.Width, node.Layout.Height);
                 if (node._cachedSweepClip == null ||
                     node._lastSweepClipRect != sweepRect ||
-                    // Negación del "menor que": si el valor es NaN la comparación
-                    // da false y el path queda inválido para siempre. Con !(<=)
-                    // NaN cuenta como dirty y se reconstruye.
-                    !(Math.Abs(node._lastSweepClipCorner - node.Corners.TopLeft) <= 0.01f))
+                    !SameCorners(node._lastSweepClipCorners, corners))
                 {
                     using var clipPathBuilder = new SKPathBuilder();
-                    clipPathBuilder.AddRoundRect(sweepRect, node.Corners.TopLeft, node.Corners.TopLeft);
+                    AddNodeRoundRect(clipPathBuilder, sweepRect, corners);
                     node._cachedSweepClip?.Dispose();
                     node._cachedSweepClip = clipPathBuilder.Detach();
                     node._lastSweepClipRect = sweepRect;
-                    node._lastSweepClipCorner = node.Corners.TopLeft;
+                    node._lastSweepClipCorners = corners;
                 }
 
                 canvas.Save();
@@ -412,7 +540,7 @@ namespace FluentWinForms.Core
                 if (filterDirty || node._cachedShadowImage == null ||
                     node._lastShadowRectWidth != rect.Width ||
                     node._lastShadowRectHeight != rect.Height ||
-                    node._lastShadowCorner != node.Corners.TopLeft)
+                    !SameCorners(node._lastShadowCorners, corners))
                 {
                     float shadowSpread = S(sh.Radius) * 2f; // margen generoso: cubre los ~3 sigma reales del blur (sigma = S(Radius)/2)
                     float padLeft = shadowSpread + Math.Max(0f, -S(sh.OffsetX));
@@ -431,8 +559,7 @@ namespace FluentWinForms.Core
                         using (var bakePaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = SKColors.Black, ImageFilter = node._cachedShadowFilter })
                         {
                             var bakeRect = new SKRect(padLeft, padTop, padLeft + rect.Width, padTop + rect.Height);
-                            if (node.Corners.TopLeft > 0) bakeCanvas.DrawRoundRect(bakeRect, node.Corners.TopLeft, node.Corners.TopLeft, bakePaint);
-                            else bakeCanvas.DrawRect(bakeRect, bakePaint);
+                            DrawNodeRoundRect(bakeCanvas, bakeRect, corners, bakePaint);
                         }
 
                         node._cachedShadowImage?.Dispose();
@@ -441,7 +568,7 @@ namespace FluentWinForms.Core
 
                     node._lastShadowRectWidth = rect.Width;
                     node._lastShadowRectHeight = rect.Height;
-                    node._lastShadowCorner = node.Corners.TopLeft;
+                    node._lastShadowCorners = corners;
                     node._lastShadowImagePadLeft = padLeft;
                     node._lastShadowImagePadTop = padTop;
 
@@ -464,16 +591,16 @@ namespace FluentWinForms.Core
                 canvas.Save();
 
                 // 1. Clip cacheado — solo se reconstruye si cambia tamaño o radio
-                if (node.Corners.TopLeft > 0)
+                if (HasAnyCorner(corners))
                 {
-                    if (node._cachedAcrylicClipPath == null || node._lastAcrylicRect != rect || node._lastAcrylicCorner != node.Corners.TopLeft)
+                    if (node._cachedAcrylicClipPath == null || node._lastAcrylicRect != rect || !SameCorners(node._lastAcrylicCorners, corners))
                     {
                         node._cachedAcrylicClipPath?.Dispose();
                         using var acrylicClipBuilder = new SKPathBuilder();
-                        acrylicClipBuilder.AddRoundRect(rect, node.Corners.TopLeft, node.Corners.TopLeft);
+                        AddNodeRoundRect(acrylicClipBuilder, rect, corners);
                         node._cachedAcrylicClipPath = acrylicClipBuilder.Detach();
                         node._lastAcrylicRect = rect;
-                        node._lastAcrylicCorner = node.Corners.TopLeft;
+                        node._lastAcrylicCorners = corners;
                     }
                     canvas.ClipPath(node._cachedAcrylicClipPath, SKClipOperation.Intersect, true);
                 }
@@ -510,10 +637,7 @@ namespace FluentWinForms.Core
 
                 // 3. Efecto "Bisel" (Glow Interno) para simular volumen de cristal 3D
                 var glowRect = new SKRect(rect.Left + 1, rect.Top + 1, rect.Right - 1, rect.Bottom - 1);
-                if (node.Corners.TopLeft > 0)
-                    canvas.DrawRoundRect(glowRect, node.Corners.TopLeft, node.Corners.TopLeft, node._cachedAcrylicGlowPaint);
-                else
-                    canvas.DrawRect(glowRect, node._cachedAcrylicGlowPaint);
+                DrawNodeRoundRect(canvas, glowRect, InsetCorners(corners, 1f), node._cachedAcrylicGlowPaint!);
 
                 canvas.Restore();
             }
@@ -564,7 +688,15 @@ namespace FluentWinForms.Core
                 }
 
                 if (blurFilter != null && colorFilter != null)
-                    node._cachedFilterImageFilter = SKImageFilter.CreateCompose(blurFilter, SKImageFilter.CreateColorFilter(colorFilter));
+                {
+                    // El compose referencia ambos filtros; las referencias
+                    // locales se liberan al salir del bloque (antes quedaban
+                    // vivas hasta el finalizador en cada cambio de filtro).
+                    using (blurFilter)
+                    using (colorFilter)
+                    using (var colorImageFilter = SKImageFilter.CreateColorFilter(colorFilter))
+                        node._cachedFilterImageFilter = SKImageFilter.CreateCompose(blurFilter, colorImageFilter);
+                }
                 else if (blurFilter != null)
                     node._cachedFilterImageFilter = blurFilter;
                 else if (colorFilter != null)
@@ -584,30 +716,35 @@ namespace FluentWinForms.Core
                 _sharedPaint.Style = SKPaintStyle.Fill;
                 if (bg.IsGradient)
                 {
+                    float gradientAngle = float.IsFinite(bg.GradientAngle) ? bg.GradientAngle : 0f;
                     if (node._cachedGradientShader == null ||
                         node._lastGradientColor1 != bg.Color1 ||
                         node._lastGradientColor2 != bg.Color2 ||
-                        node._lastGradientRect != rect)
+                        node._lastGradientRect != rect ||
+                        MathF.Abs(node._lastGradientAngle - gradientAngle) > 0.01f)
                     {
+                        GetGradientPoints(rect, gradientAngle, out SKPoint gradStart, out SKPoint gradEnd);
                         node._cachedGradientShader?.Dispose();
                         node._cachedGradientShader = SKShader.CreateLinearGradient(
-                            new SKPoint(rect.Left, rect.Top), new SKPoint(rect.Right, rect.Bottom),
+                            gradStart, gradEnd,
                             new SKColor[] { bg.Color1.ToSKColor(), bg.Color2.ToSKColor() }, null, SKShaderTileMode.Clamp);
                         node._lastGradientColor1 = bg.Color1;
                         node._lastGradientColor2 = bg.Color2;
                         node._lastGradientRect = rect;
+                        node._lastGradientAngle = gradientAngle;
                     }
                     _sharedPaint.Shader = node._cachedGradientShader;
+                    _sharedPaint.IsDither = true;
                 }
                 else
                 {
                     _sharedPaint.Color = bg.Color1.ToSKColor();
                 }
 
-                if (node.Corners.TopLeft > 0) canvas.DrawRoundRect(rect, node.Corners.TopLeft, node.Corners.TopLeft, _sharedPaint);
-                else canvas.DrawRect(rect, _sharedPaint);
+                DrawNodeRoundRect(canvas, rect, corners, _sharedPaint);
 
                 _sharedPaint.Shader = null; // 👈 sin Dispose() — pertenece al cache del nodo (mismo patrón que ImageFilter)
+                _sharedPaint.IsDither = false;
             }
 
             // 🔥 IMPORTANTE: NO se disponen aquí — pertenecen al cache del nodo, se liberan en ReleaseNativeResources()
@@ -618,21 +755,19 @@ namespace FluentWinForms.Core
             if (_isRippling && Enabled && node == _rippleNode && node.Ripple.Color.A > 0)
             {
                 canvas.Save();
-                if (node.Corners.TopLeft > 0)
+                if (HasAnyCorner(corners))
                 {
-                    // Clip cacheado: solo se reconstruye si cambia el rect o la esquina.
+                    // Clip cacheado: solo se reconstruye si cambia el rect o las esquinas.
                     if (node._cachedRippleClip == null ||
                         node._lastRippleClipRect != rect ||
-                        // !(<=) para que NaN cuente como dirty (misma regla que
-                        // los demás clips cacheados).
-                        !(Math.Abs(node._lastRippleClipCorner - node.Corners.TopLeft) <= 0.01f))
+                        !SameCorners(node._lastRippleClipCorners, corners))
                     {
                         using var rClipBuilder = new SKPathBuilder();
-                        rClipBuilder.AddRoundRect(rect, node.Corners.TopLeft, node.Corners.TopLeft);
+                        AddNodeRoundRect(rClipBuilder, rect, corners);
                         node._cachedRippleClip?.Dispose();
                         node._cachedRippleClip = rClipBuilder.Detach();
                         node._lastRippleClipRect = rect;
-                        node._lastRippleClipCorner = node.Corners.TopLeft;
+                        node._lastRippleClipCorners = corners;
                     }
                     canvas.ClipPath(node._cachedRippleClip, SKClipOperation.Intersect, true);
                 }
@@ -648,30 +783,7 @@ namespace FluentWinForms.Core
                 canvas.Restore();
             }
 
-            // 9. BORDE ASIMÉTRICO
-            if (bd.NormalColor.A > 0)
-            {
-                _sharedPaint.Reset();
-                _sharedPaint.IsAntialias = true;
-                _sharedPaint.Style = SKPaintStyle.Stroke;
-                _sharedPaint.Color = bd.NormalColor.ToSKColor();
-
-                bool isUniform = bd.Thickness.Top == bd.Thickness.Right && bd.Thickness.Top == bd.Thickness.Bottom && bd.Thickness.Top == bd.Thickness.Left;
-
-                if (isUniform && bd.Thickness.Top > 0)
-                {
-                    _sharedPaint.StrokeWidth = bd.Thickness.Top;
-                    if (node.Corners.TopLeft > 0) canvas.DrawRoundRect(rect, node.Corners.TopLeft, node.Corners.TopLeft, _sharedPaint);
-                    else canvas.DrawRect(rect, _sharedPaint);
-                }
-                else if (!isUniform)
-                {
-                    if (bd.Thickness.Top > 0) { _sharedPaint.StrokeWidth = bd.Thickness.Top; canvas.DrawLine(rect.Left, rect.Top + bd.Thickness.Top / 2, rect.Right, rect.Top + bd.Thickness.Top / 2, _sharedPaint); }
-                    if (bd.Thickness.Right > 0) { _sharedPaint.StrokeWidth = bd.Thickness.Right; canvas.DrawLine(rect.Right - bd.Thickness.Right / 2, rect.Top, rect.Right - bd.Thickness.Right / 2, rect.Bottom, _sharedPaint); }
-                    if (bd.Thickness.Bottom > 0) { _sharedPaint.StrokeWidth = bd.Thickness.Bottom; canvas.DrawLine(rect.Left, rect.Bottom - bd.Thickness.Bottom / 2, rect.Right, rect.Bottom - bd.Thickness.Bottom / 2, _sharedPaint); }
-                    if (bd.Thickness.Left > 0) { _sharedPaint.StrokeWidth = bd.Thickness.Left; canvas.DrawLine(rect.Left + bd.Thickness.Left / 2, rect.Top, rect.Left + bd.Thickness.Left / 2, rect.Bottom, _sharedPaint); }
-                }
-            }
+            // 9. BORDE — se pinta al final, después de imagen e hijos (ver 11.5)
 
             // 🔥 9.5  IMÁGENES DEL NODO — ZERO-ALLOC: decodifica una sola vez por referencia de Image
             if (node.Content.Image != null && node.Content.ImageOpacity > 0)
@@ -699,7 +811,8 @@ namespace FluentWinForms.Core
                 }
 
                 if (node._cachedContentImage != null)
-                    canvas.DrawImage(node._cachedContentImage, rect, SKSamplingOptions.Default, _sharedPaint);
+                    canvas.DrawImage(node._cachedContentImage, rect,
+                        GetContentImageSampling(node._cachedContentImage, rect), _sharedPaint);
 
                 _sharedPaint.ColorFilter?.Dispose();
                 _sharedPaint.ColorFilter = null;
@@ -722,11 +835,17 @@ namespace FluentWinForms.Core
                 _sharedPaint.Reset();
                 _sharedPaint.IsAntialias = true;
                 _sharedFont ??= new SKFont();
-                _sharedFont.Edging = SKFontEdging.SubpixelAntialias;
-                _sharedFont.Subpixel = true;
+                // Receta del badge: AA en grises (sin LCD sobre superficie con
+                // alfa), tamaño físico entero y baseline anclada al píxel.
+                // Subpixel + tamaño fraccionario repartían cada glifo entre
+                // dos píxeles y era lo que hacía ver el texto "borroso".
+                _sharedFont.Edging = SKFontEdging.Antialias;
+                _sharedFont.Subpixel = false;
+                _sharedFont.BaselineSnap = true;
                 _sharedFont.Hinting = SKFontHinting.Full;
+                _sharedFont.Embolden = false;
                 _sharedPaint.Color = currentTextColor.ToSKColor();
-                _sharedFont.Size = S(node.Content.FontSize);
+                _sharedFont.Size = MathF.Max(1f, MathF.Round(S(node.Content.FontSize)));
                 _sharedFont.Typeface = GetOrCreateTypeface(node.Content.FontFamily, node.Content.IsBold, node.Content.IsItalic);
 
                 float tx = textRect.Left;
@@ -735,32 +854,47 @@ namespace FluentWinForms.Core
                 else if (node.Content.HorizontalAlignment == StringAlignment.Far) { hAlign = SKTextAlign.Right; tx = textRect.Right; }
                 else { hAlign = SKTextAlign.Left; }
 
+                // Anclar el punto de apoyo al píxel físico. El tamaño ya es
+                // entero; sin esto la baseline/centro fraccionarios vuelven a
+                // suavizar el glifo aunque la fuente sea AA en grises.
+                tx = MathF.Round(tx);
+
                 if (node.Content.WordWrap)
                 {
                     var lines = WrapTextSkia(node.Content.Text, _sharedFont, textRect.Width);
-                    float lineHeight = _sharedFont.Metrics.Descent - _sharedFont.Metrics.Ascent;
+                    // Interlineado a píxel entero: evita que cada línea caiga
+                    // en una fase distinta y unas se vean más nítidas que otras.
+                    float lineHeight = MathF.Max(1f, MathF.Round(
+                        _sharedFont.Metrics.Descent - _sharedFont.Metrics.Ascent));
                     float totalHeight = lines.Count * lineHeight;
 
-                    float ty = textRect.Top - _sharedFont.Metrics.Ascent;
-                    if (node.Content.VerticalAlignment == StringAlignment.Center) ty = textRect.MidY - (totalHeight / 2f) - _sharedFont.Metrics.Ascent;
-                    else if (node.Content.VerticalAlignment == StringAlignment.Far) ty = textRect.Bottom - totalHeight - _sharedFont.Metrics.Ascent;
+                    float ty = MathF.Round(textRect.Top - _sharedFont.Metrics.Ascent);
+                    if (node.Content.VerticalAlignment == StringAlignment.Center) ty = MathF.Round(textRect.MidY - (totalHeight / 2f) - _sharedFont.Metrics.Ascent);
+                    else if (node.Content.VerticalAlignment == StringAlignment.Far) ty = MathF.Round(textRect.Bottom - totalHeight - _sharedFont.Metrics.Ascent);
 
+                    float decorationOffset = MathF.Round(S(2f));
                     foreach (var line in lines)
                     {
                         canvas.DrawText(line, tx, ty, hAlign, _sharedFont, _sharedPaint);
-                        if (node.Content.Decoration == TextDecoration.Underline)
+                        if (node.Content.Decoration != TextDecoration.None)
                         {
                             SKRect lb = new SKRect();
                             _sharedFont.MeasureText(line, out lb);
-                            float underlineY = ty + S(2f);
-                            canvas.DrawLine(lb.Left + tx, underlineY, lb.Right + tx, underlineY, _sharedPaint);
-                        }
-                        else if (node.Content.Decoration == TextDecoration.Strikethrough)
-                        {
-                            SKRect lb = new SKRect();
-                            _sharedFont.MeasureText(line, out lb);
-                            float strikeY = ty - (lb.Height / 2f);
-                            canvas.DrawLine(lb.Left + tx, strikeY, lb.Right + tx, strikeY, _sharedPaint);
+                            float y = node.Content.Decoration == TextDecoration.Underline
+                                ? MathF.Round(ty + decorationOffset)
+                                : MathF.Round(ty - (lb.Height / 2f));
+                            // MeasureText mide desde el origen, pero DrawText
+                            // usa hAlign: centrar/derechar la línea igual que
+                            // el texto (antes se desplazaba media anchura).
+                            float textWidth = lb.Width;
+                            float startX = hAlign switch
+                            {
+                                SKTextAlign.Center => tx - textWidth / 2f,
+                                SKTextAlign.Right => tx - textWidth,
+                                _ => tx
+                            };
+                            canvas.DrawLine(MathF.Round(startX), y,
+                                MathF.Round(startX + textWidth), y, _sharedPaint);
                         }
                         ty += lineHeight;
                     }
@@ -769,20 +903,26 @@ namespace FluentWinForms.Core
                 {
                     _sharedFont.MeasureText(node.Content.Text, out SKRect textBounds);
 
-                    float ty = textRect.Top;
+                    float ty;
                     if (node.Content.VerticalAlignment == StringAlignment.Center) ty = textRect.MidY - textBounds.MidY;
                     else if (node.Content.VerticalAlignment == StringAlignment.Far) ty = textRect.Bottom - textBounds.Bottom;
                     else ty = textRect.Top - textBounds.Top;
+                    ty = MathF.Round(ty);
 
-                    if (node.Content.Decoration == TextDecoration.Underline)
+                    if (node.Content.Decoration != TextDecoration.None)
                     {
-                        float underlineY = ty + S(2f);
-                        canvas.DrawLine(textBounds.Left + tx, underlineY, textBounds.Right + tx, underlineY, _sharedPaint);
-                    }
-                    else if (node.Content.Decoration == TextDecoration.Strikethrough)
-                    {
-                        float strikeY = ty - (textBounds.Height / 2f);
-                        canvas.DrawLine(textBounds.Left + tx, strikeY, textBounds.Right + tx, strikeY, _sharedPaint);
+                        float y = node.Content.Decoration == TextDecoration.Underline
+                            ? MathF.Round(ty + S(2f))
+                            : MathF.Round(ty - (textBounds.Height / 2f));
+                        float textWidth = textBounds.Width;
+                        float startX = hAlign switch
+                        {
+                            SKTextAlign.Center => tx - textWidth / 2f,
+                            SKTextAlign.Right => tx - textWidth,
+                            _ => tx
+                        };
+                        canvas.DrawLine(MathF.Round(startX), y,
+                            MathF.Round(startX + textWidth), y, _sharedPaint);
                     }
 
                     canvas.DrawText(node.Content.Text, tx, ty, hAlign, _sharedFont, _sharedPaint);
@@ -836,19 +976,19 @@ namespace FluentWinForms.Core
             if (node.Children.Count > 0)
             {
                 canvas.Save();
-                if (node.Corners.TopLeft > 0)
+                if (HasAnyCorner(corners))
                 {
                     // Clip de hijos cacheado por nodo (antes se creaba por frame).
                     if (node._cachedChildrenClip == null ||
                         node._lastChildrenClipRect != rect ||
-                        !(Math.Abs(node._lastChildrenClipCorner - node.Corners.TopLeft) <= 0.01f))
+                        !SameCorners(node._lastChildrenClipCorners, corners))
                     {
                         using var clipPathBuilder = new SKPathBuilder();
-                        clipPathBuilder.AddRoundRect(rect, node.Corners.TopLeft, node.Corners.TopLeft);
+                        AddNodeRoundRect(clipPathBuilder, rect, corners);
                         node._cachedChildrenClip?.Dispose();
                         node._cachedChildrenClip = clipPathBuilder.Detach();
                         node._lastChildrenClipRect = rect;
-                        node._lastChildrenClipCorner = node.Corners.TopLeft;
+                        node._lastChildrenClipCorners = corners;
                     }
                     canvas.ClipPath(node._cachedChildrenClip, SKClipOperation.Intersect, true);
                 }
@@ -857,6 +997,41 @@ namespace FluentWinForms.Core
                 foreach (var child in node.Children) RenderNodeTree(canvas, child);
                 canvas.Restore();
             }
+
+            // 11.5 BORDE ASIMÉTRICO — al final para que el borde interior no
+            // quede tapado por la imagen estirada o por hijos con padding 0.
+            if (bd.NormalColor.A > 0)
+            {
+                _sharedPaint.Reset();
+                _sharedPaint.IsAntialias = true;
+                _sharedPaint.Style = SKPaintStyle.Stroke;
+                _sharedPaint.Color = bd.NormalColor.ToSKColor();
+
+                bool isUniform = bd.Thickness.Top == bd.Thickness.Right && bd.Thickness.Top == bd.Thickness.Bottom && bd.Thickness.Top == bd.Thickness.Left;
+
+                if (isUniform && bd.Thickness.Top > 0)
+                {
+                    // Borde hacia dentro: el centro del trazo se desplaza media
+                    // pluma. Un borde de 1 px queda en [0,1] y no se reparte
+                    // entre dos píxeles (antes se veía gris y suave).
+                    float thickness = MathF.Max(0.5f, bd.Thickness.Top);
+                    if (rect.Width > thickness && rect.Height > thickness)
+                    {
+                        _sharedPaint.StrokeWidth = thickness;
+                        float inset = thickness / 2f;
+                        DrawNodeRoundRect(canvas, InsetRect(rect, inset),
+                            InsetCorners(corners, inset), _sharedPaint);
+                    }
+                }
+                else if (!isUniform)
+                {
+                    if (bd.Thickness.Top > 0) { _sharedPaint.StrokeWidth = bd.Thickness.Top; canvas.DrawLine(rect.Left, rect.Top + bd.Thickness.Top / 2, rect.Right, rect.Top + bd.Thickness.Top / 2, _sharedPaint); }
+                    if (bd.Thickness.Right > 0) { _sharedPaint.StrokeWidth = bd.Thickness.Right; canvas.DrawLine(rect.Right - bd.Thickness.Right / 2, rect.Top, rect.Right - bd.Thickness.Right / 2, rect.Bottom, _sharedPaint); }
+                    if (bd.Thickness.Bottom > 0) { _sharedPaint.StrokeWidth = bd.Thickness.Bottom; canvas.DrawLine(rect.Left, rect.Bottom - bd.Thickness.Bottom / 2, rect.Right, rect.Bottom - bd.Thickness.Bottom / 2, _sharedPaint); }
+                    if (bd.Thickness.Left > 0) { _sharedPaint.StrokeWidth = bd.Thickness.Left; canvas.DrawLine(rect.Left + bd.Thickness.Left / 2, rect.Top, rect.Left + bd.Thickness.Left / 2, rect.Bottom, _sharedPaint); }
+                }
+            }
+
             // 12. BADGE — zero-alloc, top-right del nodo
             if (node.Badge.IsVisible)
             {
@@ -984,8 +1159,10 @@ namespace FluentWinForms.Core
                     _lastBaseGradientRect = fillRect;
                 }
                 _sharedPaint.Shader = _cachedBaseGradientShader;
+                _sharedPaint.IsDither = true; // banding visible en fondos grandes/oscuros
                 canvas.DrawPath(fillPath, _sharedPaint);
                 _sharedPaint.Shader = null; // 👈 sin Dispose() — pertenece al cache del control
+                _sharedPaint.IsDither = false;
             }
             else
             {
