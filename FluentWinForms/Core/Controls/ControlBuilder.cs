@@ -498,8 +498,11 @@ namespace FluentWinForms.Core
             });
             return this;
         }
-        public ControlBuilder<T> Gradient(string hexFrom, string hexTo, int angle = 0) => Gradient(hexFrom, hexTo, (double)angle);
-        public ControlBuilder<T> Gradient(string hexFrom, string hexTo, double angle = 0)
+        // 135° = diagonal superior-izquierda → inferior-derecha (la misma
+        // diagonal que dibujaba el motor anterior). El ángulo usa semántica
+        // CSS: 0 = abajo→arriba, 90 = izquierda→derecha.
+        public ControlBuilder<T> Gradient(string hexFrom, string hexTo, int angle = 135) => Gradient(hexFrom, hexTo, (double)angle);
+        public ControlBuilder<T> Gradient(string hexFrom, string hexTo, double angle = 135)
         {
             var bg = _node.Background;
             bg.Color1 = ParseHex(hexFrom);
@@ -792,7 +795,7 @@ namespace FluentWinForms.Core
             internal StateBuilder(VisualStateOverrides s) { _s = s; }
 
             public StateBuilder Background(string hex) { try { _s.Background = new BackgroundData { Color1 = ParseHex(hex), IsGradient = false }; } catch { } return this; }
-            public StateBuilder Gradient(string hexFrom, string hexTo, double angle = 0)
+            public StateBuilder Gradient(string hexFrom, string hexTo, double angle = 135)
             {
                 try { _s.Background = new BackgroundData { Color1 = ParseHex(hexFrom), Color2 = ParseHex(hexTo), IsGradient = true, GradientAngle = (float)angle }; }
                 catch { }

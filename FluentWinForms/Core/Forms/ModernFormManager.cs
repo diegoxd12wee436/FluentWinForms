@@ -1578,7 +1578,7 @@ namespace FluentWinForms.Core
                         // que se acaba de activar ni devolver la imagen todavía.
                         ClearBlurBackdrop(disableNative: false, restoreBackground: false);
                         // En nativo no debe quedar motor custom vivo (ni sus
-                        // buffers GPU): el harness lo usa como invariante.
+                        // buffers GPU): se libera para no solapar ambos caminos.
                         SafeDispose(ref _d2dBlurHelper);
                         EnableDoubleBuffering(_targetForm);
                         LogNativeBlur("blur nativo ON (permanente)");

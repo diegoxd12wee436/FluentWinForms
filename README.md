@@ -71,7 +71,7 @@ var btn = FluentElement.Design("save").Glow("#0055ff", 14).Apply(this);
 ```
 
 Requisitos y límites:
-- El ejecutable debe declarar **Windows 10/11 en su manifiesto** (`supportedOS`). Sin eso Windows aplica el modo de compatibilidad de Windows 7 y `WS_EX_LAYERED` falla en ventanas hijas (error 87). `FluentWinForms/app.manifest` es el ejemplo; el harness usa el mismo archivo. Para visual styles nativos, el manifiesto incluye además la dependencia `Microsoft.Windows.Common-Controls` v6.
+- El ejecutable debe declarar **Windows 10/11 en su manifiesto** (`supportedOS`). Sin eso Windows aplica el modo de compatibilidad de Windows 7 y `WS_EX_LAYERED` falla en ventanas hijas (error 87). `FluentWinForms/app.manifest` es el ejemplo; el ejecutable de ejemplo usa el mismo archivo. Para visual styles nativos, el manifiesto incluye además la dependencia `Microsoft.Windows.Common-Controls` v6.
 - Una capa por padre. El coste es un bitmap del tamaño del cliente y un `UpdateLayeredWindow` por repintado. Solo se crea si ese padre tiene un control con glow/sombra.
 - `ModernGlowOverlay.Enabled = false` antes de crear los forms desactiva el overlay globalmente (opt-out). Los ya adjuntos siguen activos hasta cerrar el form.
 - El overlay va **detrás** de los controles: el cuerpo tapa su parte del halo y el borde exterior del control queda visible dentro del cliente del padre.
@@ -231,7 +231,7 @@ var btn = FluentElement.Design("save").Glow("#0055ff", 14).Apply(this);
 ```
 
 Requirements and limits:
-- The executable must declare **Windows 10/11 in its manifest** (`supportedOS`). Otherwise Windows applies Windows 7 compatibility mode and `WS_EX_LAYERED` fails on child windows (error 87). `FluentWinForms/app.manifest` is the reference; the harness uses the same file. For native visual styles, the manifest also includes the `Microsoft.Windows.Common-Controls` v6 dependency.
+- The executable must declare **Windows 10/11 in its manifest** (`supportedOS`). Otherwise Windows applies Windows 7 compatibility mode and `WS_EX_LAYERED` fails on child windows (error 87). `FluentWinForms/app.manifest` is the reference; the sample executable uses the same file. For native visual styles, the manifest also includes the `Microsoft.Windows.Common-Controls` v6 dependency.
 - One layer per parent. The cost is a client-sized bitmap and one `UpdateLayeredWindow` per repaint. It is only created when that parent has a control with glow/shadow.
 - `ModernGlowOverlay.Enabled = false` before creating the forms disables the overlay globally (opt-out). Already attached overlays stay active until the form closes.
 - The overlay sits **behind** the controls: the body hides its part of the halo and the control's outer edge remains visible inside the parent client area.

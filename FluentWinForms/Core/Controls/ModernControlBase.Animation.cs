@@ -3,6 +3,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Threading;
 using System.Windows.Forms;
 
 
@@ -15,6 +16,8 @@ namespace FluentWinForms.Core
         // =====================================================================
         protected Rectangle _logicalBounds = Rectangle.Empty;
         protected bool _isEngineExpanding = false;
+        private int _engineExpandDepth;
+        private int _physicalBoundsRequest;
 
         [Browsable(false), EditorBrowsable(EditorBrowsableState.Never)]
         public Rectangle LogicalBounds => _logicalBounds.IsEmpty ? this.Bounds : _logicalBounds;
@@ -115,9 +118,17 @@ namespace FluentWinForms.Core
         /// <summary>Fuerza el recálculo de la expansión física (para el builder).</summary>
         internal void RefreshPhysicalBounds() => UpdatePhysicalBounds();
 
-        protected virtual void UpdatePhysicalBounds()
+        protected virtual void UpdatePhysicalBounds(bool presentImmediately = false)
         {
             if (_logicalBounds.IsEmpty || _visualNode == null) return;
+
+            // Solo las llamadas que pueden calcular bounds participan en la
+            // generación: una llamada sin árbol visual no debe invalidar un
+            // cierre pendiente válido (dejaría el HWND expandido). Con árbol,
+            // cualquier llamada posterior descarta el cierre viejo: si el
+            // usuario re-entra en hover antes del BeginInvoke del encogimiento,
+            // ese closure no debe aplicarse ni pintarse.
+            int request = Interlocked.Increment(ref _physicalBoundsRequest);
 
             // En el camino VisualNode la escala del control NO se dibuja: solo
             // la del nodo. Incluirla aquí inflaba el HWND y tapaba hermanos.
@@ -199,20 +210,65 @@ namespace FluentWinForms.Core
             if (!IsHandleCreated || IsDisposed || DesignMode) return;
 
             Action update = () => {
+                // Un request más nuevo (p. ej. re-entrada en hover) hace que
+                // este closure quede obsoleto: aplicarlo encogería el HWND
+                // mientras la nueva animación lo necesita expandido.
+                if (request != Volatile.Read(ref _physicalBoundsRequest)) return;
                 try
                 {
-                    _isEngineExpanding = true;
+                    EnterEngineExpansion();
                     SetBounds(newBounds.X, newBounds.Y, newBounds.Width, newBounds.Height);
                     // 🔥 FIX FANTASMA: forzar rebuild inmediato antes del próximo WM_PAINT
                     if (Width > 0 && Height > 0) RebuildCanvas();
+                    // 🔥 FIX ENTRE CORTE: el HWND se mueve/expande antes de que
+                    // llegue el WM_PAINT asíncrono; DWM alcanza a mostrar la
+                    // franja recién expuesta con el fondo del padre (la línea
+                    // vertical del hover). Presentar el frame en el mismo tick
+                    // evita ese estado intermedio. Solo en transiciones de
+                    // hover, nunca en creación de handle/DPI/attach.
+                    if (presentImmediately) PresentFrameNow();
                 }
-                finally { _isEngineExpanding = false; }
+                finally { ExitEngineExpansion(); }
             };
             try { if (InvokeRequired) BeginInvoke(update); else update(); }
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
         }
 
+        private void EnterEngineExpansion()
+        {
+            _engineExpandDepth++;
+            _isEngineExpanding = true;
+        }
+
+        private void ExitEngineExpansion()
+        {
+            if (_engineExpandDepth > 0) _engineExpandDepth--;
+            _isEngineExpanding = _engineExpandDepth > 0;
+        }
+
+        /// <summary>
+        /// Presenta el frame actual de forma síncrona. Se usa solo en las
+        /// transiciones de hover: al expandir el HWND, el WM_PAINT asíncrono
+        /// deja ver la franja recién expuesta con el fondo del padre.
+        /// Invalidate + Update no invalida hijos ni depende de overrides de
+        /// Refresh en subclases. Cualquier fallo del padre o del render se
+        /// registra: una transición no debe abortarse por un paint síncrono.
+        /// </summary>
+        private void PresentFrameNow()
+        {
+            try
+            {
+                Invalidate();
+                Update();
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            catch (Exception ex)
+            {
+                Trace.TraceError($"[ModernForms] No se pudo presentar el frame físico: {ex}");
+            }
+        }
 
         // Búsqueda en Stack (Cero Garbage Collector)
         // Escanea Scale + Translate de hover/press — solo durante animación
@@ -310,7 +366,7 @@ namespace FluentWinForms.Core
             if (!_isAnimating && !DesignMode)
             {
                 _isAnimating = true;
-                UpdatePhysicalBounds();
+                UpdatePhysicalBounds(presentImmediately: true);
                 AnimationManager.Register(this);
             }
         }
@@ -446,7 +502,7 @@ namespace FluentWinForms.Core
             else
             {
                 _isAnimating = false;
-                UpdatePhysicalBounds();
+                UpdatePhysicalBounds(presentImmediately: true);
                 AnimationManager.Unregister(this);
             }
         }

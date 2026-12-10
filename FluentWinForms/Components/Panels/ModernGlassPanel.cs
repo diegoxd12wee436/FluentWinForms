@@ -46,7 +46,7 @@ namespace FluentWinForms.Panel_Controls
         [Category("Modern Appearance")]
         public new Color BorderColor { get => _borderColor; set { _borderColor = value; InvalidateCaches(); } }
 
-        private float _gradientAngle = 45f;
+        private float _gradientAngle = 135f; // CSS: diagonal TL→BR (equivalente al 45 antiguo)
         [Category("Modern Appearance")]
         public float GradientAngle { get => _gradientAngle; set { _gradientAngle = value % 360f; InvalidateCaches(); } }
 
@@ -84,7 +84,7 @@ namespace FluentWinForms.Panel_Controls
         protected override void OnMouseEnter(EventArgs e) { /* SILENCIADO */ }
         protected override void OnMouseLeave(EventArgs e) { /* SILENCIADO */ }
         // Panel no necesita HWND expandido — cero hover scale, cero translate
-        protected override void UpdatePhysicalBounds() { }
+        protected override void UpdatePhysicalBounds(bool presentImmediately = false) { }
 
         private void InvalidateCaches()
         {
@@ -218,16 +218,24 @@ namespace FluentWinForms.Panel_Controls
             }
         }
 
-        private void GetGradientPoints(float width, float height, float angle, out SKPoint start, out SKPoint end)
+        private static void GetGradientPoints(float width, float height, float angle, out SKPoint start, out SKPoint end)
         {
+            // Misma semántica CSS que el motor de nodos: 0 = abajo→arriba,
+            // 90 = izquierda→derecha, 135 = diagonal superior-izquierda→
+            // inferior-derecha. La longitud es la de CSS Images.
+            if (!float.IsFinite(angle)) angle = 0f;
+
             float angleRad = angle * (float)(Math.PI / 180f);
-            float diagonal = (float)Math.Sqrt(width * width + height * height);
-            float dx = (float)(Math.Cos(angleRad) * diagonal / 2f);
-            float dy = (float)(Math.Sin(angleRad) * diagonal / 2f);
+            float dirX = (float)Math.Sin(angleRad);
+            float dirY = -(float)Math.Cos(angleRad);
+            float length = Math.Max(1f,
+                Math.Abs(width * dirX) + Math.Abs(height * dirY));
             float cx = width / 2f;
             float cy = height / 2f;
-            start = new SKPoint(cx - dx, cy - dy);
-            end = new SKPoint(cx + dx, cy + dy);
+            float halfX = dirX * length / 2f;
+            float halfY = dirY * length / 2f;
+            start = new SKPoint(cx - halfX, cy - halfY);
+            end = new SKPoint(cx + halfX, cy + halfY);
         }
 
         // =========================================================
@@ -267,7 +275,8 @@ namespace FluentWinForms.Panel_Controls
                     else if (BackdropStyle == PanelBackdropStyle.Gradient)
                     {
                         GetGradientPoints(contentRect.Width, contentRect.Height, _gradientAngle, out SKPoint p1, out SKPoint p2);
-                        using (var grad = new SKPaint { Shader = SKShader.CreateLinearGradient(p1, p2, new[] { BackgroundColor.ToSKColor(), BackgroundColor2.ToSKColor() }, new[] { 0f, 1f }, SKShaderTileMode.Clamp), IsAntialias = true })
+                        using (var shader = SKShader.CreateLinearGradient(p1, p2, new[] { BackgroundColor.ToSKColor(), BackgroundColor2.ToSKColor() }, new[] { 0f, 1f }, SKShaderTileMode.Clamp))
+                        using (var grad = new SKPaint { Shader = shader, IsAntialias = true, IsDither = true })
                             canvas.DrawPath(path, grad);
                     }
                     else
@@ -310,7 +319,8 @@ namespace FluentWinForms.Panel_Controls
                 else if (BackdropStyle == PanelBackdropStyle.Gradient)
                 {
                     GetGradientPoints(contentRect.Width, contentRect.Height, _gradientAngle, out SKPoint p1, out SKPoint p2);
-                    using (var grad = new SKPaint { Shader = SKShader.CreateLinearGradient(p1, p2, new[] { BackgroundColor.ToSKColor(), BackgroundColor2.ToSKColor() }, new[] { 0f, 1f }, SKShaderTileMode.Clamp), IsAntialias = true })
+                    using (var shader = SKShader.CreateLinearGradient(p1, p2, new[] { BackgroundColor.ToSKColor(), BackgroundColor2.ToSKColor() }, new[] { 0f, 1f }, SKShaderTileMode.Clamp))
+                    using (var grad = new SKPaint { Shader = shader, IsAntialias = true, IsDither = true })
                         canvas.DrawPath(path, grad);
                 }
                 else
