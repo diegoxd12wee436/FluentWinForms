@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches-ignore:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  build-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.slnx') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Restore
+        run: dotnet restore FluentWinForms.slnx
+
+      - name: Build Debug
+        run: dotnet build FluentWinForms.slnx -c Debug --no-restore -warnaserror
+
+      - name: Build Release
+        run: dotnet build FluentWinForms.slnx -c Release --no-restore -warnaserror
+
+      - name: Test
+        run: dotnet test FluentWinForms.slnx -c Release --no-build --no-restore
