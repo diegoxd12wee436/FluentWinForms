@@ -155,16 +155,25 @@ namespace FluentWinForms.Core
         }
 
         /// <summary>
-        /// Canal cuantizado a pasos de 8. El tinte cambia cada frame durante
-        /// una transición; cuantizarlo reduce la creación del filtro nativo a
-        /// uno cada 2-3 frames. Un valor no nulo nunca baja de 8: redondear
-        /// un alfa 1-3 a 0 haría desaparecer la sombra de golpe.
+        /// Canal RGB cuantizado a pasos de 8. El tinte cambia cada frame
+        /// durante una transición; cuantizarlo reduce la creación del filtro
+        /// nativo a uno cada 2-3 frames.
         /// </summary>
         private static byte QuantizeTintChannel(byte value)
         {
-            if (value == 0) return 0;
             int q = (value + 4) & ~7;
-            return (byte)Math.Max(8, Math.Min(255, q));
+            return (byte)Math.Min(255, q);
+        }
+
+        /// <summary>
+        /// Alfa cuantizado sin colapsar tintes casi transparentes: redondear
+        /// un alfa 1-3 a 0 haría desaparecer la sombra de golpe. El suelo solo
+        /// aplica al alfa, no a RGB (un negro casi puro debe seguir negro).
+        /// </summary>
+        private static byte QuantizeTintAlpha(byte value)
+        {
+            if (value == 0) return 0;
+            return (byte)Math.Max(8, (int)QuantizeTintChannel(value));
         }
 
         /// <summary>
@@ -177,7 +186,7 @@ namespace FluentWinForms.Core
         internal static SKColorFilter EnsureShadowTintFilter(RenderNode node, Color tint)
         {
             Color quantized = Color.FromArgb(
-                QuantizeTintChannel(tint.A),
+                QuantizeTintAlpha(tint.A),
                 QuantizeTintChannel(tint.R),
                 QuantizeTintChannel(tint.G),
                 QuantizeTintChannel(tint.B));
