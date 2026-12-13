@@ -128,16 +128,20 @@ namespace FluentWinForms.Core
         /// padre para que el overlay lo dibuje con Skia. No dibuja nada.
         /// </summary>
         internal bool TryGetRootGlow(out SKImage? image, out float x, out float y,
-            out float scaleX, out float scaleY, out float centerX, out float centerY)
+            out float scaleX, out float scaleY, out float centerX, out float centerY,
+            out SKColorFilter? tintFilter)
         {
             image = null;
             x = y = centerX = centerY = 0f;
             scaleX = scaleY = 1f;
+            tintFilter = null;
 
             RenderNode? node = _visualNode;
             if (node == null || node._cachedShadowImage == null) return false;
             if (node.Shadow.Radius <= 0f) return false;
-            if (GetGlowStepColor(node).A <= 0) return false;
+            Color tint = ResolveShadowColor(node);
+            if (tint.A <= 0) return false;
+            tintFilter = EnsureShadowTintFilter(node, tint);
 
             float tx = node.TranslateX;
             float ty = node.TranslateY;
@@ -185,16 +189,26 @@ namespace FluentWinForms.Core
             return true;
         }
 
-        /// <summary>Color efectivo del step actual (misma regla que el bake).</summary>
-        internal static Color GetGlowStepColor(RenderNode node)
+        /// <summary>
+        /// Color efectivo de la sombra con la misma interpolación que el
+        /// render (base → hover → press → disabled). Antes se cambiaba en
+        /// seco al 50 % del hover, que era el salto visible del halo.
+        /// </summary>
+        internal static Color ResolveShadowColor(RenderNode node)
         {
             Color color = node.Shadow.Color;
-            if (node.HoverState.Shadow.HasValue && node.HoverProgress >= 0.5f)
-                color = node.HoverState.Shadow.Value.Color;
-            if (node.PressState.Shadow.HasValue && node.PressProgress >= 0.5f)
-                color = node.PressState.Shadow.Value.Color;
+
+            if (node.HoverProgress > 0 && node.HoverState.Shadow.HasValue)
+                color = LerpColor(color, node.HoverState.Shadow.Value.Color,
+                    Easing.Calculate(node.Easing, node.HoverProgress));
+
+            if (node.PressProgress > 0 && node.PressState.Shadow.HasValue)
+                color = LerpColor(color, node.PressState.Shadow.Value.Color,
+                    Easing.Calculate(node.Easing, node.PressProgress));
+
             if (!node.Enabled && node.DisabledState.Shadow.HasValue)
                 color = node.DisabledState.Shadow.Value.Color;
+
             return color;
         }
     }

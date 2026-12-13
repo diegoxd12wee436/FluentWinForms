@@ -121,11 +121,16 @@ namespace FluentWinForms.Core
         [Browsable(false)] public float PressProgress { get; set; } = 0f;
         [Browsable(false)] public float AnimatedScale { get; set; } = 1.0f;
         [Browsable(false)] internal SKImageFilter? _cachedShadowFilter;
-        [Browsable(false)] internal Color _lastShadowColor = Color.Empty;
+        [Browsable(false)] internal SKImage? _cachedShadowImage;
+        // La sombra se hornea como máscara blanca (independiente del estado):
+        // el color se aplica al dibujar con este filtro, así hover/press
+        // interpolan el halo sin rehornear la imagen.
+        [Browsable(false)] internal SKPaint? _cachedShadowPaint;
+        [Browsable(false)] internal SKColorFilter? _cachedShadowTintFilter;
+        [Browsable(false)] internal Color _lastShadowTint = Color.Empty;
         [Browsable(false)] internal float _lastShadowRadius = -1f;
         [Browsable(false)] internal float _lastShadowOffsetX = float.MinValue;
         [Browsable(false)] internal float _lastShadowOffsetY = float.MinValue;
-        [Browsable(false)] internal SKImage? _cachedShadowImage;
         [Browsable(false)] internal float _lastShadowImagePadLeft;
         [Browsable(false)] internal float _lastShadowImagePadTop;
         [Browsable(false)] internal float _lastShadowRectWidth = -1f;
@@ -172,6 +177,11 @@ namespace FluentWinForms.Core
             _cachedShadowFilter = null;
             _cachedShadowImage?.Dispose();
             _cachedShadowImage = null;
+            _cachedShadowPaint?.Dispose();
+            _cachedShadowPaint = null;
+            _cachedShadowTintFilter?.Dispose();
+            _cachedShadowTintFilter = null;
+            _lastShadowTint = Color.Empty;
             _cachedSvgTint?.Dispose();
             _cachedSvgTint = null;
             _cachedContentImage?.Dispose();

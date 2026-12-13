@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Forms;
 
 namespace FluentWinForms.Core
 {
@@ -39,7 +40,29 @@ namespace FluentWinForms.Core
         private static Thread? _renderThread;
         private static volatile bool _isRunning = false;
         private static volatile bool _isShuttingDown = false;
-        private static TimeSpan _targetInterval = TimeSpan.Zero;
+
+        // Pacing en ticks para lectura atómica desde el hilo de render.
+        // 0 = Unlocked. Arranca a 60 Hz hasta que el primer Register detecte
+        // el refresco real del monitor.
+        private static long _targetIntervalTicks = TimeSpan.TicksPerSecond / 60;
+
+        // Auto-detección del refresco: se desactiva en cuanto la app fija
+        // Mode explícitamente (ahí manda la configuración del usuario).
+        private static volatile bool _autoRefresh = true;
+        private static long _lastRefreshProbeTicks = 0;
+        private static int _refreshProbeBusy = 0;
+        private static readonly long RefreshProbeIntervalTicks = Stopwatch.Frequency * 3; // 3 s
+
+        // Nombre GDI del último monitor conocido. Lo resuelve Register en el
+        // hilo UI; el bucle de render lo revalida cada 3 s con P/Invoke puro
+        // (sin tocar Controls desde el hilo de render).
+        private static string? _autoAnchorDevice;
+
+        // Modo fijado por la app: -1 = automático, 0 = Unlocked, 60/120 = fijo.
+        // Mode NO deriva de los ticks detectados: el enum solo define 60/120 y
+        // un panel de 144/165 Hz devolvería un valor indefinido (y Mode=Mode
+        // lanzaría ArgumentOutOfRangeException).
+        private static int _configuredMode = -1;
 
         // ZERO-ALLOCATION WAKE (Reemplaza a los CancellationTokenSource)
         private static readonly ManualResetEventSlim _wakeEvent = new ManualResetEventSlim(false);
@@ -120,15 +143,117 @@ namespace FluentWinForms.Core
 
         public static FpsMode Mode
         {
-            get => _targetInterval == TimeSpan.Zero ? FpsMode.Unlocked : (FpsMode)Math.Round(1000.0 / _targetInterval.TotalMilliseconds);
+            get
+            {
+                // En automático se reporta Unlocked: la tasa real está en
+                // RefreshRateHz. Nunca se inventa un valor del enum.
+                int configured = Volatile.Read(ref _configuredMode);
+                return configured >= 0 ? (FpsMode)configured : FpsMode.Unlocked;
+            }
             set
             {
-                if (value == FpsMode.Unlocked) _targetInterval = TimeSpan.Zero;
-                else
+                if (value != FpsMode.Unlocked && !Enum.IsDefined(typeof(FpsMode), value))
+                    throw new ArgumentOutOfRangeException(nameof(value));
+
+                // En automático el getter devuelve Unlocked. Asignar ese mismo
+                // valor (p. ej. `Mode = Mode` o restaurar ajustes) no debe
+                // apagar la detección ni dejar el loop a 1 ms: para forzar
+                // Unlocked hay que desactivar antes AutoRefreshEnabled.
+                if (_autoRefresh && value == Mode) return;
+
+                // Fijar Mode a mano desactiva la auto-detección: manda la app.
+                Volatile.Write(ref _configuredMode, (int)value);
+                _autoRefresh = false;
+                Volatile.Write(ref _targetIntervalTicks,
+                    value == FpsMode.Unlocked ? 0 : TimeSpan.TicksPerSecond / (int)value);
+            }
+        }
+
+        /// <summary>
+        /// Reactiva (o desactiva) el pacing automático por refresco del
+        /// monitor. Reactivarlo vuelve a Mode=Unlocked y aplica de inmediato
+        /// el refresco detectado, sin esperar a la próxima ráfaga.
+        /// </summary>
+        public static bool AutoRefreshEnabled
+        {
+            get => _autoRefresh;
+            set
+            {
+                _autoRefresh = value;
+                if (value)
                 {
-                    if (!Enum.IsDefined(typeof(FpsMode), value)) throw new ArgumentOutOfRangeException(nameof(value));
-                    _targetInterval = TimeSpan.FromTicks(TimeSpan.TicksPerSecond / (int)value);
+                    Volatile.Write(ref _configuredMode, -1);
+                    Interlocked.Exchange(ref _lastRefreshProbeTicks, 0);
+                    RefreshPacingFromDevice();
                 }
+            }
+        }
+
+        /// <summary>Refresco objetivo actual (0 si Unlocked).</summary>
+        public static int RefreshRateHz
+        {
+            get
+            {
+                long ticks = Volatile.Read(ref _targetIntervalTicks);
+                if (ticks <= 0) return 0;
+                return (int)Math.Round((double)TimeSpan.TicksPerSecond / ticks);
+            }
+        }
+
+        /// <summary>
+        /// Resuelve el monitor del control (hilo UI) y ajusta el pacing. Se
+        /// llama al registrar un control: un panel de 144 Hz debe animar a
+        /// 144 y uno de 60 a 60, sin asumir 60 ni despertar cada ms.
+        /// </summary>
+        internal static void RefreshPacing(Control? anchor)
+        {
+            if (!_autoRefresh) return;
+
+            try
+            {
+                if (RefreshRateDetector.TryGetDeviceName(anchor, out string? device) &&
+                    !string.IsNullOrEmpty(device) &&
+                    !string.Equals(device, _autoAnchorDevice, StringComparison.Ordinal))
+                {
+                    // Monitor distinto: forzar sondeo inmediato aunque el
+                    // caché de 3 s no haya vencido.
+                    _autoAnchorDevice = device;
+                    Interlocked.Exchange(ref _lastRefreshProbeTicks, 0);
+                }
+            }
+            catch { }
+
+            RefreshPacingFromDevice();
+        }
+
+        /// <summary>
+        /// Sondeo seguro desde cualquier hilo: solo P/Invoke, nunca toca
+        /// controles. Se llama al registrar y cada 3 s dentro del bucle, así
+        /// un cambio de monitor también se corrige con una animación en curso.
+        /// Si la detección falla se conserva el último refresco válido.
+        /// </summary>
+        private static void RefreshPacingFromDevice()
+        {
+            if (!_autoRefresh) return;
+
+            long now = Stopwatch.GetTimestamp();
+            if (now - Interlocked.Read(ref _lastRefreshProbeTicks) < RefreshProbeIntervalTicks) return;
+
+            if (Interlocked.Exchange(ref _refreshProbeBusy, 1) != 0) return;
+            try
+            {
+                Interlocked.Exchange(ref _lastRefreshProbeTicks, now);
+
+                if (!RefreshRateDetector.TryDetectDevice(Volatile.Read(ref _autoAnchorDevice), out int hz)) return;
+                if (!_autoRefresh) return;
+
+                long ticks = TimeSpan.TicksPerSecond / hz;
+                if (Volatile.Read(ref _targetIntervalTicks) != ticks)
+                    Volatile.Write(ref _targetIntervalTicks, ticks);
+            }
+            finally
+            {
+                Volatile.Write(ref _refreshProbeBusy, 0);
             }
         }
 
@@ -239,6 +364,12 @@ namespace FluentWinForms.Core
         public static void Register(ModernControlBase c)
         {
             if (c == null) return;
+
+            // El primer control que anima marca el ritmo del monitor donde vive.
+            Control? anchor = c.FindForm();
+            if (anchor == null && c.IsHandleCreated) anchor = c;
+            RefreshPacing(anchor);
+
             lock (_lock)
             {
                 for (int i = 0; i < _subsMaster.Count; i++) if (_subsMaster[i].TryGetTarget(out var t) && ReferenceEquals(t, c)) return;
@@ -308,12 +439,23 @@ namespace FluentWinForms.Core
                             _wakeEvent.Wait(250);
                             _wakeEvent.Reset();
                             if (_isShuttingDown) break;
+                            // No contar el tiempo dormido como frame: al
+                            // reanudar el dt volvería a avanzar la animación
+                            // de golpe (>250 ms).
+                            lastTicks = sw.ElapsedTicks;
                             continue;
                         }
                     }
 
-                    TimeSpan effectiveTarget = _targetInterval;
-                    if (_adaptiveEnabled && _targetInterval > TimeSpan.Zero)
+                    // Re-sondea el monitor cada 3 s aunque haya una animación
+                    // larga en curso (mover la ventana entre monitores).
+                    if (_autoRefresh) RefreshPacingFromDevice();
+
+                    long targetTicks = Volatile.Read(ref _targetIntervalTicks);
+                    TimeSpan effectiveTarget = targetTicks > 0
+                        ? TimeSpan.FromTicks(targetTicks)
+                        : TimeSpan.Zero;
+                    if (_adaptiveEnabled && targetTicks > 0)
                     {
                         double cpuLoad = _metricsProvider?.GetCpuLoad() ?? 0.0;
                         bool onBattery = _metricsProvider?.IsOnBattery() ?? false;
@@ -325,7 +467,11 @@ namespace FluentWinForms.Core
                             {
                                 try { if (currentSubs[i].TryGetTarget(out var c) && c is IHighFpsPreference pref && pref.PreferHighFpsOnBattery) { anyControlPrefersHigh = true; break; } } catch { }
                             }
-                            if (!anyControlPrefersHigh) effectiveTarget = TimeSpan.FromMilliseconds(1000.0 / Math.Max(30, (int)Mode));
+                            if (!anyControlPrefersHigh)
+                            {
+                                int hz = (int)Math.Round((double)TimeSpan.TicksPerSecond / targetTicks);
+                                effectiveTarget = TimeSpan.FromMilliseconds(1000.0 / Math.Min(60, Math.Max(30, hz)));
+                            }
                         }
                         else if (onBattery && _allowHighFpsOnBattery) { }
                         else
@@ -369,9 +515,9 @@ namespace FluentWinForms.Core
                     // 🔥 FIX PASO 3: Pacing Híbrido de Alta Precisión (Bajo consumo de CPU)
                     if (effectiveTarget > TimeSpan.Zero)
                     {
-                        long targetTicks = effectiveTarget.Ticks;
+                        long frameTargetTicks = effectiveTarget.Ticks;
                         long elapsedForFrameTicks = sw.ElapsedTicks - nowTicks;
-                        long waitTicks = targetTicks - elapsedForFrameTicks;
+                        long waitTicks = frameTargetTicks - elapsedForFrameTicks;
 
                         if (waitTicks > 0)
                         {
@@ -383,7 +529,7 @@ namespace FluentWinForms.Core
                             }
 
                             // Si solo faltan migajas (< 2ms), cedemos el procesador sin quemar ciclos.
-                            if ((sw.ElapsedTicks - nowTicks) < targetTicks)
+                            if ((sw.ElapsedTicks - nowTicks) < frameTargetTicks)
                             {
                                 Thread.Sleep(0); // o Thread.Yield();
                             }
@@ -452,7 +598,7 @@ namespace FluentWinForms.Core
 
         public static string DumpDiagnostics()
         {
-            return $"AnimMgr Running={IsRunning} Mode={Mode} Subs={SubscriberCount} Frames={Frames} " +
+            return $"AnimMgr Running={IsRunning} Mode={Mode} Hz={RefreshRateHz} Auto={_autoRefresh} Subs={SubscriberCount} Frames={Frames} " +
                    $"AvgDt={AvgDtMs:0.00}ms P95={P95FrameTimeMs:0.00}ms P99={P99FrameTimeMs:0.00}ms " +
                    $"MaxDt={MaxDtMs:0.00}ms Drops={FrameDrops} Forced={ForcedFrames} Uptime={Uptime.TotalSeconds:0}s";
         }
