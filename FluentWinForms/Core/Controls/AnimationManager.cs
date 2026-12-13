@@ -145,7 +145,95 @@ namespace FluentWinForms.Core
         }
 
         public interface ISystemMetricsProvider { double GetCpuLoad(); bool IsOnBattery(); }
-        private class DefaultMetricsProvider : ISystemMetricsProvider { public double GetCpuLoad() => 0.0; public bool IsOnBattery() => false; }
+
+        /// <summary>
+        /// Proveedor por defecto sin dependencias externas: batería con
+        /// GetSystemPowerStatus y CPU con el delta de GetSystemTimes.
+        /// Muestrea como máximo una vez por segundo y nunca lanza, así el
+        /// ahorro adaptativo funciona sin que la app inyecte nada.
+        /// </summary>
+        private sealed class DefaultMetricsProvider : ISystemMetricsProvider
+        {
+            private static readonly long SampleIntervalTicks = Stopwatch.Frequency; // 1 s
+            private readonly object _sync = new object();
+            private long _lastSample;
+            private ulong _lastIdle;
+            private ulong _lastKernel;
+            private ulong _lastUser;
+            private double _cpu;
+            private bool _onBattery;
+
+            public double GetCpuLoad() { Sample(); return Volatile.Read(ref _cpu); }
+            public bool IsOnBattery() { Sample(); return _onBattery; }
+
+            private void Sample()
+            {
+                long now = Stopwatch.GetTimestamp();
+                if (now - Interlocked.Read(ref _lastSample) < SampleIntervalTicks) return;
+
+                lock (_sync)
+                {
+                    now = Stopwatch.GetTimestamp();
+                    if (now - _lastSample < SampleIntervalTicks) return;
+                    _lastSample = now;
+
+                    try
+                    {
+                        if (GetSystemTimes(out FileTime idle, out FileTime kernel, out FileTime user))
+                        {
+                            ulong i = ToUInt64(idle);
+                            ulong k = ToUInt64(kernel);
+                            ulong u = ToUInt64(user);
+                            if (_lastKernel != 0 || _lastUser != 0)
+                            {
+                                // kernel ya incluye idle: el total es kernel+user.
+                                ulong total = (k - _lastKernel) + (u - _lastUser);
+                                ulong idleDelta = i - _lastIdle;
+                                if (total > 0)
+                                    _cpu = Math.Max(0.0, Math.Min(1.0,
+                                        1.0 - (double)idleDelta / total));
+                            }
+                            _lastIdle = i;
+                            _lastKernel = k;
+                            _lastUser = u;
+                        }
+                    }
+                    catch { /* el ahorro es best-effort */ }
+
+                    try
+                    {
+                        if (GetSystemPowerStatus(out PowerStatus status))
+                            _onBattery = status.ACLineStatus == 0;
+                    }
+                    catch { }
+                }
+            }
+
+            private static ulong ToUInt64(FileTime value)
+                => ((ulong)value.High << 32) | value.Low;
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct FileTime { public uint Low; public uint High; }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct PowerStatus
+            {
+                public byte ACLineStatus;
+                public byte BatteryFlag;
+                public byte BatteryLifePercent;
+                public byte Reserved1;
+                public int BatteryLifeTime;
+                public int BatteryFullLifeTime;
+            }
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool GetSystemTimes(
+                out FileTime idleTime, out FileTime kernelTime, out FileTime userTime);
+
+            [DllImport("kernel32.dll")]
+            private static extern bool GetSystemPowerStatus(out PowerStatus status);
+        }
+
         private static ISystemMetricsProvider _metricsProvider = new DefaultMetricsProvider();
 
         public static void SetSystemMetricsProvider(ISystemMetricsProvider provider) => _metricsProvider = provider ?? new DefaultMetricsProvider();
