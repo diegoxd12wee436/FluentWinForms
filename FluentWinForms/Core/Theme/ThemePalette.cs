@@ -66,10 +66,12 @@ namespace FluentWinForms.Core
         public static event Action? ThemeChanged;
 
         private static bool _isSyncingWithSystem = false;
+        private static bool _wasHighContrast = false;
         private static readonly object _syncLock = new object(); // Candado Anti-Choques de Hilos
 
         static AppTheme()
         {
+            _wasHighContrast = SystemInformation.HighContrast;
             ApplyTheme(ThemePalette.Light); // Inicialización segura por defecto
         }
 
@@ -87,7 +89,27 @@ namespace FluentWinForms.Core
             PrimaryHover = SafeParse(palette.PrimaryHover, Color.Blue);
             PrimaryPress = SafeParse(palette.PrimaryPress, Color.DarkBlue);
 
+            ApplyHighContrastOverrides();
+
             ThemeChanged?.Invoke();
+        }
+
+        /// <summary>
+        /// En alto contraste manda Windows: se ignoran los hex de la paleta y
+        /// se usan colores de sistema, que garantizan contraste suficiente.
+        /// </summary>
+        private static void ApplyHighContrastOverrides()
+        {
+            if (!SystemInformation.HighContrast) return;
+
+            Surface = SystemColors.Window;
+            SurfaceAlt = SystemColors.Control;
+            Text = SystemColors.WindowText;
+            TextMuted = SystemColors.GrayText;
+            Border = SystemColors.WindowFrame;
+            Primary = SystemColors.Highlight;
+            PrimaryHover = SystemColors.Highlight;
+            PrimaryPress = SystemColors.HotTrack;
         }
 
         /// <summary>
@@ -155,7 +177,19 @@ namespace FluentWinForms.Core
 
         private static void ApplySystemTheme()
         {
+            bool highContrast = SystemInformation.HighContrast;
+            bool highContrastChanged = highContrast != _wasHighContrast;
+            _wasHighContrast = highContrast;
+
             bool isSystemDark = GetSystemThemeIsDark();
+
+            // El alto contraste manda sobre claro/oscuro: recargar siempre,
+            // aunque el modo (light/dark) no haya cambiado.
+            if (highContrastChanged)
+            {
+                Reload();
+                return;
+            }
 
             // Solo redibuja la UI si hubo un cambio real
             if (isSystemDark && !IsDarkMode) SetDarkMode();

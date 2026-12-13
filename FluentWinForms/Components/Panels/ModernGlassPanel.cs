@@ -19,6 +19,7 @@ namespace FluentWinForms.Panel_Controls
     [Description("Panel Estático Premium. Cero Ripple, Captura estática, transparencia real de Skia, y bordes perfectos.")]
     public class ModernGlassPanel : ModernControlBase
     {
+        internal override AccessibleRole AccessibilityRole => AccessibleRole.Pane;
         // =========================================================
         // 🚫 OCULTANDO PROPIEDADES INNECESARIAS DE TU MOTOR 🚫
         // =========================================================
