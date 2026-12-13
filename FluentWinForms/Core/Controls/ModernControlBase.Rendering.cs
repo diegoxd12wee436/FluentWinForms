@@ -159,7 +159,7 @@ namespace FluentWinForms.Core
         /// durante una transición; cuantizarlo reduce la creación del filtro
         /// nativo a uno cada 2-3 frames.
         /// </summary>
-        private static byte QuantizeTintChannel(byte value)
+        internal static byte QuantizeTintChannel(byte value)
         {
             int q = (value + 4) & ~7;
             return (byte)Math.Min(255, q);
@@ -170,7 +170,7 @@ namespace FluentWinForms.Core
         /// un alfa 1-3 a 0 haría desaparecer la sombra de golpe. El suelo solo
         /// aplica al alfa, no a RGB (un negro casi puro debe seguir negro).
         /// </summary>
-        private static byte QuantizeTintAlpha(byte value)
+        internal static byte QuantizeTintAlpha(byte value)
         {
             if (value == 0) return 0;
             return (byte)Math.Max(8, (int)QuantizeTintChannel(value));
