@@ -157,13 +157,14 @@ namespace FluentWinForms.Core
         /// <summary>
         /// Canal cuantizado a pasos de 8. El tinte cambia cada frame durante
         /// una transición; cuantizarlo reduce la creación del filtro nativo a
-        /// uno cada 2-3 frames, y 1/32 de alfa no se distingue en un halo
-        /// difuminado.
+        /// uno cada 2-3 frames. Un valor no nulo nunca baja de 8: redondear
+        /// un alfa 1-3 a 0 haría desaparecer la sombra de golpe.
         /// </summary>
         private static byte QuantizeTintChannel(byte value)
         {
+            if (value == 0) return 0;
             int q = (value + 4) & ~7;
-            return (byte)Math.Min(255, q);
+            return (byte)Math.Max(8, Math.Min(255, q));
         }
 
         /// <summary>
@@ -552,6 +553,7 @@ namespace FluentWinForms.Core
             {
                 bool filterDirty = node._cachedShadowFilter == null ||
                     node._lastShadowRadius != sh.Radius ||
+                    node._lastShadowDpiScale != _dpiScale ||
                     node._lastShadowOffsetX != sh.OffsetX ||
                     node._lastShadowOffsetY != sh.OffsetY;
 
@@ -565,6 +567,7 @@ namespace FluentWinForms.Core
                     node._cachedShadowFilter = SKImageFilter.CreateDropShadowOnly(
                             S(sh.OffsetX), S(sh.OffsetY), S(sh.Radius) / 2f, S(sh.Radius) / 2f, SKColors.White);
                     node._lastShadowRadius = sh.Radius;
+                    node._lastShadowDpiScale = _dpiScale;
                     node._lastShadowOffsetX = sh.OffsetX;
                     node._lastShadowOffsetY = sh.OffsetY;
                 }

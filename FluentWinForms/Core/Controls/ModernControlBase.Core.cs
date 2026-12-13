@@ -235,13 +235,7 @@ namespace FluentWinForms.Core
             // real evita el recorte a DPI menor y el texto "chico" a DPI mayor.
             float factor = oldScale > 0f ? _dpiScale / oldScale : 1f;
             if (_visualNode != null && Math.Abs(factor - 1f) > 0.001f)
-            {
                 ScaleNodeLayout(_visualNode, factor);
-                // La sombra horneada y sus filtros se crearon con el _dpiScale
-                // anterior y filterDirty no compara DPI: liberarlos fuerza el
-                // rebake con la escala nueva.
-                _visualNode.ReleaseReconstructibleCaches();
-            }
 
             ClearCaches();
             UpdatePhysicalBounds();        // FASE 1: recalcula el margen desde el tamaño LÓGICO

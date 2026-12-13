@@ -425,9 +425,9 @@ namespace FluentWinForms.Core
                 canvas.Save();
                 // La máscara es blanca: el overlay aplica el mismo tinte que el
                 // canvas del control (filtro cacheado en el nodo, cero alloc).
-                paint.ColorFilter = tintFilter;
                 try
                 {
+                    paint.ColorFilter = tintFilter;
                     if (scaleX != 1f || scaleY != 1f)
                     {
                         canvas.Translate(centerX, centerY);

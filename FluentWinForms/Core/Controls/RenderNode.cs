@@ -129,6 +129,7 @@ namespace FluentWinForms.Core
         [Browsable(false)] internal SKColorFilter? _cachedShadowTintFilter;
         [Browsable(false)] internal Color _lastShadowTint = Color.Empty;
         [Browsable(false)] internal float _lastShadowRadius = -1f;
+        [Browsable(false)] internal float _lastShadowDpiScale = -1f;
         [Browsable(false)] internal float _lastShadowOffsetX = float.MinValue;
         [Browsable(false)] internal float _lastShadowOffsetY = float.MinValue;
         [Browsable(false)] internal float _lastShadowImagePadLeft;
