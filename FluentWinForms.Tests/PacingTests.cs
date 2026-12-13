@@ -29,6 +29,7 @@ namespace FluentWinForms.Tests
         {
             Assert.Equal(AnimationManager.FpsMode.Unlocked, AnimationManager.Mode);
             Assert.InRange(AnimationManager.RefreshRateHz, 1, 500);
+            Assert.InRange(AnimationManager.RefreshRateExactHz, 1.0, 500.0);
         }
 
         [Fact]
@@ -37,6 +38,7 @@ namespace FluentWinForms.Tests
             AnimationManager.Mode = AnimationManager.FpsMode.Fps60;
 
             Assert.Equal(60, AnimationManager.RefreshRateHz);
+            Assert.Equal(60.0, AnimationManager.RefreshRateExactHz, 3);
             Assert.Equal(AnimationManager.FpsMode.Fps60, AnimationManager.Mode);
             Assert.False(AnimationManager.AutoRefreshEnabled);
         }

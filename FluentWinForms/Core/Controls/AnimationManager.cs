@@ -50,6 +50,10 @@ namespace FluentWinForms.Core
         // el refresco real del monitor.
         private static long _targetIntervalTicks = TimeSpan.TicksPerSecond / 60;
 
+        // Tasa exacta publicada junto a los ticks: 59.94/119.88 no caben en
+        // un int y el detector fraccional (QueryDisplayConfig) las conoce.
+        private static double _targetHzExact = 60.0;
+
         // Auto-detección del refresco: se desactiva en cuanto la app fija
         // Mode explícitamente (ahí manda la configuración del usuario).
         private static volatile bool _autoRefresh = true;
@@ -62,6 +66,10 @@ namespace FluentWinForms.Core
         // detectar cambios de modo del mismo monitor. Un cambio de monitor se
         // re-ancla en el siguiente Register (inicio de ráfaga).
         private static string? _autoAnchorDevice;
+
+        // HWND del ancla (solo el handle, nunca el Control): permite re-anclar
+        // el monitor desde el hilo de render con MonitorFromWindow.
+        private static long _autoAnchorHwnd;
 
         // Modo fijado por la app: -1 = automático, 0 = Unlocked, 60/120 = fijo.
         // Mode NO deriva de los ticks detectados: el enum solo define 60/120 y
@@ -277,6 +285,8 @@ namespace FluentWinForms.Core
                     Volatile.Write(ref _configuredMode, (int)value);
                     Volatile.Write(ref _targetIntervalTicks,
                         value == FpsMode.Unlocked ? 0 : TimeSpan.TicksPerSecond / (int)value);
+                    Volatile.Write(ref _targetHzExact,
+                        value == FpsMode.Unlocked ? 0.0 : (int)value);
                     Interlocked.Increment(ref _pacingEpoch);
                 }
             }
@@ -319,12 +329,27 @@ namespace FluentWinForms.Core
         }
 
         /// <summary>
+        /// Refresco objetivo exacto (0 si Unlocked). A diferencia de
+        /// <see cref="RefreshRateHz"/> conserva fracciones como 59.94 o 119.88.
+        /// </summary>
+        public static double RefreshRateExactHz => Volatile.Read(ref _targetHzExact);
+
+        /// <summary>
         /// Resuelve el monitor del control (hilo UI) y ajusta el pacing. Se
         /// llama al registrar un control: un panel de 144 Hz debe animar a
         /// 144 y uno de 60 a 60, sin asumir 60 ni despertar cada ms.
         /// </summary>
         internal static void RefreshPacing(Control? anchor)
         {
+            // Guardar el HWND del ancla permite re-detectar el monitor desde el
+            // hilo de render con MonitorFromWindow (sin tocar el Control).
+            try
+            {
+                if (anchor != null && !anchor.IsDisposed && anchor.IsHandleCreated)
+                    Interlocked.Exchange(ref _autoAnchorHwnd, anchor.Handle.ToInt64());
+            }
+            catch { }
+
             if (!_autoRefresh) return;
 
             try
@@ -350,11 +375,56 @@ namespace FluentWinForms.Core
         }
 
         /// <summary>
+        /// Monitor actual del HWND anclado (P/Invoke puro, seguro desde el
+        /// hilo de render). Devuelve null si todavía no hay handle.
+        /// </summary>
+        private static string? ProbeAnchorDevice()
+        {
+            long hwnd = Interlocked.Read(ref _autoAnchorHwnd);
+            if (hwnd == 0) return null;
+
+            try
+            {
+                IntPtr monitor = MonitorFromWindow(new IntPtr(hwnd), MonitorDefaultToNearest);
+                if (monitor == IntPtr.Zero) return null;
+
+                var info = new MonitorInfoEx { cbSize = (uint)Marshal.SizeOf<MonitorInfoEx>() };
+                if (!GetMonitorInfo(monitor, ref info)) return null;
+                return string.IsNullOrEmpty(info.szDevice) ? null : info.szDevice;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private const uint MonitorDefaultToNearest = 2;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct MonitorInfoEx
+        {
+            public uint cbSize;
+            public NativeRect rcMonitor;
+            public NativeRect rcWork;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfoEx lpmi);
+
+        /// <summary>
         /// Sondeo seguro desde cualquier hilo: solo P/Invoke, nunca toca
-        /// controles. Se llama al registrar y cada 3 s dentro del bucle, así
-        /// un cambio de modo del monitor anclado también se corrige con una
-        /// animación en curso. Mover la ventana a otro monitor se re-ancla en
-        /// el siguiente Register (inicio de ráfaga).
+        /// controles. Se llama al registrar y cada 3 s dentro del bucle: así
+        /// un cambio de modo del monitor o mover la ventana a otro monitor se
+        /// corrige con una animación en curso (MonitorFromWindow + HWND
+        /// guardado, sin acceder al Control desde el hilo de render).
         /// Si la detección falla se conserva el último refresco válido.
         /// </summary>
         private static void RefreshPacingFromDevice()
@@ -370,8 +440,22 @@ namespace FluentWinForms.Core
             {
                 Interlocked.Exchange(ref _lastRefreshProbeTicks, now);
 
-                bool detected = RefreshRateDetector.TryDetectDevice(
-                    Volatile.Read(ref _autoAnchorDevice), out int hz);
+                // Re-anclaje a mitad de animación: si la ventana cambió de
+                // monitor, MonitorFromWindow (P/Invoke puro) lo delata y este
+                // mismo sondeo ya usa el nombre nuevo.
+                string? liveDevice = ProbeAnchorDevice();
+                if (!string.IsNullOrEmpty(liveDevice) &&
+                    !string.Equals(liveDevice, Volatile.Read(ref _autoAnchorDevice), StringComparison.Ordinal))
+                {
+                    lock (_pacingLock)
+                    {
+                        if (!_autoRefresh) return;
+                        _autoAnchorDevice = liveDevice;
+                    }
+                }
+
+                bool detected = RefreshRateDetector.TryDetectDeviceExact(
+                    Volatile.Read(ref _autoAnchorDevice), out double hzExact);
 
                 // Publicación atómica con la configuración: si Mode cambió
                 // durante el P/Invoke, el resultado se descarta dentro del
@@ -391,10 +475,14 @@ namespace FluentWinForms.Core
                     if (keepCurrent) return;
 
                     long ticks = detected
-                        ? TimeSpan.TicksPerSecond / hz
+                        ? (long)Math.Round(TimeSpan.TicksPerSecond / hzExact)
                         : TimeSpan.TicksPerSecond / 60; // respaldo si el target era 0
+                    if (ticks <= 0) ticks = TimeSpan.TicksPerSecond / 60;
+
                     if (Volatile.Read(ref _targetIntervalTicks) != ticks)
                         Volatile.Write(ref _targetIntervalTicks, ticks);
+
+                    Volatile.Write(ref _targetHzExact, detected ? hzExact : 60.0);
                 }
             }
             finally
@@ -735,10 +823,20 @@ namespace FluentWinForms.Core
                                 if (ms > 0) _wakeEvent.Wait(ms);
                             }
 
-                            // Si solo faltan migajas (< 2ms), cedemos el procesador sin quemar ciclos.
-                            if ((sw.ElapsedTicks - nowTicks) < frameTargetSwTicks)
+                            // Tramo final: espera activa acotada. Un único
+                            // Sleep(0) cedía el quantum entero y a 165/240 Hz
+                            // podía sobrepasar el target hasta ~2 ms. Ahora se
+                            // revalida el reloj y solo se hace spin en el
+                            // último cuarto de milisegundo.
+                            long remaining = frameTargetSwTicks - (sw.ElapsedTicks - nowTicks);
+                            while (remaining > 0)
                             {
-                                Thread.Sleep(0); // o Thread.Yield();
+                                if (remaining > Stopwatch.Frequency / 4000)
+                                    Thread.Sleep(0);
+                                else
+                                    Thread.SpinWait(50);
+
+                                remaining = frameTargetSwTicks - (sw.ElapsedTicks - nowTicks);
                             }
                         }
                         else { Interlocked.Increment(ref _frameDrops); }
@@ -813,7 +911,7 @@ namespace FluentWinForms.Core
 
         public static string DumpDiagnostics()
         {
-            return $"AnimMgr Running={IsRunning} Mode={Mode} Hz={RefreshRateHz} Auto={_autoRefresh} Subs={SubscriberCount} Frames={Frames} " +
+            return $"AnimMgr Running={IsRunning} Mode={Mode} Hz={RefreshRateHz} HzExact={RefreshRateExactHz:0.###} Auto={_autoRefresh} Subs={SubscriberCount} Frames={Frames} " +
                    $"AvgDt={AvgDtMs:0.00}ms P95={P95FrameTimeMs:0.00}ms P99={P99FrameTimeMs:0.00}ms " +
                    $"MaxDt={MaxDtMs:0.00}ms Drops={FrameDrops} Forced={ForcedFrames} Uptime={Uptime.TotalSeconds:0}s";
         }

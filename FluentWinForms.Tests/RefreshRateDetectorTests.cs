@@ -1,4 +1,5 @@
 using FluentWinForms.Core;
+using System;
 using Xunit;
 
 namespace FluentWinForms.Tests
@@ -28,6 +29,16 @@ namespace FluentWinForms.Tests
 
             Assert.False(detected);
             Assert.Equal(0, hz);
+        }
+
+        [Fact]
+        public void ExactRateIsCoherentWithTheIntegerFallback()
+        {
+            bool exact = RefreshRateDetector.TryDetectDeviceExact(null, out double hz);
+            bool integer = RefreshRateDetector.TryDetectDevice(null, out int integerHz);
+
+            if (exact) Assert.InRange(hz, 23.5, 500.5);
+            if (exact && integer) Assert.InRange(Math.Abs(hz - integerHz), 0.0, 1.0);
         }
     }
 }
