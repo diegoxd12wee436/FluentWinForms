@@ -64,6 +64,11 @@ namespace FluentWinForms.Core
         // lanzaría ArgumentOutOfRangeException).
         private static int _configuredMode = -1;
 
+        // Época del pacing: cualquier cambio de configuración la incrementa y
+        // un sondeo en vuelo descarta su resultado. Evita que el hilo de
+        // render pise un Mode fijado justo después del setter.
+        private static int _pacingEpoch = 0;
+
         // ZERO-ALLOCATION WAKE (Reemplaza a los CancellationTokenSource)
         private static readonly ManualResetEventSlim _wakeEvent = new ManualResetEventSlim(false);
 
@@ -141,6 +146,11 @@ namespace FluentWinForms.Core
         public static bool AllowHighFpsOnBattery { get => _allowHighFpsOnBattery; set => _allowHighFpsOnBattery = value; }
         public interface IHighFpsPreference { bool PreferHighFpsOnBattery { get; } }
 
+        /// <summary>
+        /// Ritmo configurado por la app. En modo automático devuelve
+        /// <see cref="FpsMode.Unlocked"/>; la tasa efectiva está en
+        /// <see cref="RefreshRateHz"/>.
+        /// </summary>
         public static FpsMode Mode
         {
             get
@@ -162,10 +172,14 @@ namespace FluentWinForms.Core
                 if (_autoRefresh && value == Mode) return;
 
                 // Fijar Mode a mano desactiva la auto-detección: manda la app.
-                Volatile.Write(ref _configuredMode, (int)value);
+                // El orden importa: primero cortar el auto (un sondeo en vuelo
+                // lo revalida al terminar), luego publicar la configuración y
+                // por último invalidar la época.
                 _autoRefresh = false;
+                Volatile.Write(ref _configuredMode, (int)value);
                 Volatile.Write(ref _targetIntervalTicks,
                     value == FpsMode.Unlocked ? 0 : TimeSpan.TicksPerSecond / (int)value);
+                Interlocked.Increment(ref _pacingEpoch);
             }
         }
 
@@ -180,6 +194,7 @@ namespace FluentWinForms.Core
             set
             {
                 _autoRefresh = value;
+                Interlocked.Increment(ref _pacingEpoch);
                 if (value)
                 {
                     Volatile.Write(ref _configuredMode, -1);
@@ -240,12 +255,25 @@ namespace FluentWinForms.Core
             if (now - Interlocked.Read(ref _lastRefreshProbeTicks) < RefreshProbeIntervalTicks) return;
 
             if (Interlocked.Exchange(ref _refreshProbeBusy, 1) != 0) return;
+            int epoch = Volatile.Read(ref _pacingEpoch);
             try
             {
                 Interlocked.Exchange(ref _lastRefreshProbeTicks, now);
 
-                if (!RefreshRateDetector.TryDetectDevice(Volatile.Read(ref _autoAnchorDevice), out int hz)) return;
+                if (!RefreshRateDetector.TryDetectDevice(Volatile.Read(ref _autoAnchorDevice), out int hz))
+                {
+                    // Sin detección no dejar el loop a ~1 ms si el target
+                    // quedó en Unlocked: 60 Hz como respaldo. Pero un Mode
+                    // fijado durante el sondeo manda.
+                    if (!_autoRefresh || epoch != Volatile.Read(ref _pacingEpoch)) return;
+                    if (Volatile.Read(ref _targetIntervalTicks) <= 0)
+                        Volatile.Write(ref _targetIntervalTicks, TimeSpan.TicksPerSecond / 60);
+                    return;
+                }
                 if (!_autoRefresh) return;
+
+                // Un Mode fijado mientras se sondeaba manda sobre el resultado.
+                if (epoch != Volatile.Read(ref _pacingEpoch)) return;
 
                 long ticks = TimeSpan.TicksPerSecond / hz;
                 if (Volatile.Read(ref _targetIntervalTicks) != ticks)
@@ -469,8 +497,13 @@ namespace FluentWinForms.Core
                             }
                             if (!anyControlPrefersHigh)
                             {
-                                int hz = (int)Math.Round((double)TimeSpan.TicksPerSecond / targetTicks);
-                                effectiveTarget = TimeSpan.FromMilliseconds(1000.0 / Math.Min(60, Math.Max(30, hz)));
+                                // Comportamiento original: en automático (o
+                                // Unlocked) el ahorro baja a _adaptiveLowFps;
+                                // un Mode manual 60/120 se respeta.
+                                int configured = Volatile.Read(ref _configuredMode);
+                                int hzCap = configured > 0 ? configured : _adaptiveLowFps;
+                                effectiveTarget = TimeSpan.FromMilliseconds(
+                                    1000.0 / Math.Max(_adaptiveLowFps, hzCap));
                             }
                         }
                         else if (onBattery && _allowHighFpsOnBattery) { }
