@@ -222,6 +222,13 @@ namespace FluentWinForms.Core
         private void OnThemeChanged()
         {
             ClearCaches();
+            // Repintar en el acto antes de avisar al overlay: si el tema
+            // reconstruye el árbol, la sombra se rehornea aquí y el overlay
+            // recibe una imagen válida (antes pintaba un frame vacío).
+            if (!IsDisposed && IsHandleCreated && Visible)
+            {
+                try { Update(); } catch { }
+            }
             RefreshVisuals();
         }
 
