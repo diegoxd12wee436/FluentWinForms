@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Drawing;
+using System.Threading;
 using System.Windows.Forms;
 using SkiaSharp;
 
@@ -23,6 +24,7 @@ namespace FluentWinForms.Core
 
         private Control? _overlayAttachParent;
         private EventHandler? _overlayAttachHandler;
+        private int _overlayNotifyQueued;
 
         protected override void OnParentChanged(EventArgs e)
         {
@@ -114,13 +116,38 @@ namespace FluentWinForms.Core
 
         internal void NotifyGlowOverlay()
         {
-            if (Parent == null) return;
-            ModernGlowOverlay.Request(Parent);
+            Control? parent = Parent;
+            if (parent == null) return;
+
+            // El tick de animación corre en el hilo de render. Request lee el
+            // diccionario de overlays y Attach muta Controls: ambos deben
+            // ejecutarse en el hilo UI. Los posts se coalescen para no crear
+            // un BeginInvoke por frame.
+            if (InvokeRequired)
+            {
+                if (Interlocked.Exchange(ref _overlayNotifyQueued, 1) == 1) return;
+                try
+                {
+                    parent.BeginInvoke(new Action(() =>
+                    {
+                        Interlocked.Exchange(ref _overlayNotifyQueued, 0);
+                        if (!IsDisposed) NotifyGlowOverlay();
+                    }));
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _overlayNotifyQueued, 0);
+                }
+                return;
+            }
+
+            ModernGlowOverlay.Request(parent);
             // Un glow configurado después de estar parentado también debe
             // crear el overlay sin intervención del usuario.
             if (HasGlow && !DesignMode && ModernGlowOverlay.Enabled &&
-                Parent.IsHandleCreated && !ModernGlowOverlay.IsAttached(Parent))
-                ModernGlowOverlay.Attach(Parent);
+                parent.IsHandleCreated && !parent.IsDisposed &&
+                !ModernGlowOverlay.IsAttached(parent))
+                ModernGlowOverlay.Attach(parent);
         }
 
         /// <summary>

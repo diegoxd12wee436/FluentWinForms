@@ -403,6 +403,38 @@ namespace FluentWinForms.Core
         }
 
         // EL CORAZÓN DE LA ANIMACIÓN (Invocado por AnimationManager)
+        private int _invalidateQueued;
+
+        /// <summary>
+        /// Invalida el control desde el hilo de render sin tocar su HWND
+        /// directamente. En UI pinta ya (sin lag); fuera de UI coalesce un
+        /// único BeginInvoke por frame.
+        /// </summary>
+        private void RequestAnimationInvalidate()
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+
+            if (InvokeRequired)
+            {
+                if (Interlocked.Exchange(ref _invalidateQueued, 1) == 1) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        Interlocked.Exchange(ref _invalidateQueued, 0);
+                        if (!IsDisposed && IsHandleCreated) Invalidate();
+                    }));
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _invalidateQueued, 0);
+                }
+                return;
+            }
+
+            Invalidate();
+        }
+
         public virtual void AnimationTick(float dt)
         {
             // 1. Validación de Ciclo de Vida
@@ -497,7 +529,7 @@ namespace FluentWinForms.Core
             if (isMoving)
             {
                 NotifyGlowOverlay();
-                this.Invalidate();
+                RequestAnimationInvalidate();
             }
             else
             {

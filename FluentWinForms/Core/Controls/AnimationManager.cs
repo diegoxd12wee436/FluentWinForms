@@ -39,7 +39,11 @@ namespace FluentWinForms.Core
         // Control del Hilo Dedicado
         private static Thread? _renderThread;
         private static volatile bool _isRunning = false;
-        private static volatile bool _isShuttingDown = false;
+
+        // Generación del hilo: Stop la incrementa y el hilo anterior deja de
+        // tocar el estado del nuevo (ni restaura la resolución de 1 ms).
+        private static int _renderGeneration = 0;
+        private static readonly object _lifecycleLock = new object();
 
         // Pacing en ticks para lectura atómica desde el hilo de render.
         // 0 = Unlocked. Arranca a 60 Hz hasta que el primer Register detecte
@@ -335,42 +339,64 @@ namespace FluentWinForms.Core
 
         public static void Start()
         {
-            if (_isRunning) return;
-
-            SetTimePeriod();
-
-            _isShuttingDown = false;
-            _isRunning = true;
-            _wakeEvent.Reset();
-
-            _renderThread = new Thread(LoopInternal)
+            lock (_lifecycleLock)
             {
-                IsBackground = true,
-                Name = "FluentWinForms_RenderThread"
-            };
+                if (_isRunning) return;
 
-            if (_setThreadPriority)
-            {
-                try { _renderThread.Priority = _loopThreadPriority; } catch { }
+                SetTimePeriod();
+
+                _isRunning = true;
+                _wakeEvent.Reset();
+
+                int generation = Interlocked.Increment(ref _renderGeneration);
+                var thread = new Thread(() => LoopInternal(generation))
+                {
+                    IsBackground = true,
+                    Name = "FluentWinForms_RenderThread"
+                };
+
+                if (_setThreadPriority)
+                {
+                    try { thread.Priority = _loopThreadPriority; } catch { }
+                }
+
+                _renderThread = thread;
+                thread.Start();
             }
-
-            _renderThread.Start();
         }
 
         public static void Stop()
         {
-            if (!_isRunning) return;
-            try
+            Thread? thread;
+            int stopGeneration;
+            lock (_lifecycleLock)
             {
-                _isShuttingDown = true;
+                if (!_isRunning) return;
+
+                // Invalidar la generación antes de despertar: el hilo sale del
+                // bucle y, si ya había uno nuevo, no toca su estado.
+                stopGeneration = Interlocked.Increment(ref _renderGeneration);
                 _wakeEvent.Set();
-                _renderThread?.Join(500);
-            }
-            catch { }
-            finally
-            {
+
+                thread = _renderThread;
+                _renderThread = null;
                 _isRunning = false;
-                RestoreTimePeriod();
+            }
+
+            // Join fuera del lock: un Stop desde el hilo de render o un
+            // Start concurrente no puede bloquearse esperando al que sale.
+            if (thread != null && thread != Thread.CurrentThread)
+            {
+                try { thread.Join(1000); } catch { }
+            }
+
+            // Si nadie arrancó un hilo nuevo mientras esperábamos, restaurar
+            // la resolución del sistema. Con un Start concurrente manda el
+            // nuevo (su SetTimePeriod no debe quedar anulado por el viejo).
+            lock (_lifecycleLock)
+            {
+                if (Volatile.Read(ref _renderGeneration) == stopGeneration)
+                    RestoreTimePeriod();
             }
         }
 
@@ -424,18 +450,25 @@ namespace FluentWinForms.Core
             if (anchor == null && c.IsHandleCreated) anchor = c;
             RefreshPacing(anchor);
 
+            bool start;
             lock (_lock)
             {
                 for (int i = 0; i < _subsMaster.Count; i++) if (_subsMaster[i].TryGetTarget(out var t) && ReferenceEquals(t, c)) return;
                 _subsMaster.Add(new WeakReference<ModernControlBase>(c));
                 UpdateActiveSubsArray();
-                if (!_isRunning) Start();
+                start = !_isRunning;
             }
+
+            // Start fuera del lock de suscriptores: su Join (en Stop) nunca
+            // puede cruzarse con una lista bloqueada.
+            if (start) Start();
         }
 
         public static void Unregister(ModernControlBase c)
         {
             if (c == null) return;
+
+            bool stop;
             lock (_lock)
             {
                 bool changed = false;
@@ -448,16 +481,28 @@ namespace FluentWinForms.Core
                     }
                 }
                 if (changed) UpdateActiveSubsArray();
-                if (_subsMaster.Count == 0) Stop();
+                stop = _subsMaster.Count == 0;
             }
+
+            // Stop (Join incluido) fuera del lock: el hilo de render puede
+            // llamar aqui desde AnimationTick y no debe esperarse a si mismo.
+            if (stop) Stop();
         }
 
-        public static void Shutdown() { lock (_lock) { Stop(); _subsMaster.Clear(); UpdateActiveSubsArray(); } }
+        public static void Shutdown()
+        {
+            lock (_lock)
+            {
+                _subsMaster.Clear();
+                UpdateActiveSubsArray();
+            }
+            Stop();
+        }
 
         // ---------------------------------------------------------------------
         // DEDICATED RENDER LOOP (Cero Locks, Cero Allocations)
         // ---------------------------------------------------------------------
-        private static void LoopInternal()
+        private static void LoopInternal(int generation)
         {
             var sw = Stopwatch.StartNew();
             long lastTicks = sw.ElapsedTicks;
@@ -465,7 +510,7 @@ namespace FluentWinForms.Core
 
             try
             {
-                while (!_isShuttingDown)
+                while (generation == Volatile.Read(ref _renderGeneration))
                 {
                     long nowTicks = sw.ElapsedTicks;
                     double dt = (nowTicks - lastTicks) * 1000.0 / Stopwatch.Frequency;
@@ -476,8 +521,17 @@ namespace FluentWinForms.Core
 
                     if (currentSubs.Length == 0)
                     {
-                        _isRunning = false;
-                        RestoreTimePeriod();
+                        // Solo el hilo vigente puede apagar el motor: uno viejo
+                        // no debe pisar el estado de la generación nueva. El
+                        // lock serializa con Start (timePeriod incluido).
+                        lock (_lifecycleLock)
+                        {
+                            if (generation == Volatile.Read(ref _renderGeneration))
+                            {
+                                _isRunning = false;
+                                RestoreTimePeriod();
+                            }
+                        }
                         return;
                     }
 
@@ -492,7 +546,7 @@ namespace FluentWinForms.Core
                         {
                             _wakeEvent.Wait(250);
                             _wakeEvent.Reset();
-                            if (_isShuttingDown) break;
+                            if (generation != Volatile.Read(ref _renderGeneration)) break;
                             // No contar el tiempo dormido como frame: al
                             // reanudar el dt volvería a avanzar la animación
                             // de golpe (>250 ms).
@@ -613,10 +667,18 @@ namespace FluentWinForms.Core
             catch (Exception ex) { try { Trace.TraceError($"[AnimationManager] Loop error: {ex}"); } catch { } }
             finally
             {
-                _isRunning = false;
                 sw.Stop();
-                RestoreTimePeriod();
-                TryCollectGarbageOnIdle();
+                bool current;
+                lock (_lifecycleLock)
+                {
+                    current = generation == Volatile.Read(ref _renderGeneration);
+                    if (current)
+                    {
+                        _isRunning = false;
+                        RestoreTimePeriod();
+                    }
+                }
+                if (current) TryCollectGarbageOnIdle();
             }
         }
 
