@@ -418,7 +418,7 @@ namespace FluentWinForms.Core
 
                 if (!control.TryGetRootGlow(out SKImage? image, out float x, out float y,
                         out float scaleX, out float scaleY, out float centerX, out float centerY,
-                        out SKColorFilter? tintFilter))
+                        out float rotation, out SKColorFilter? tintFilter))
                     continue;
 
                 drawn++;
@@ -428,10 +428,13 @@ namespace FluentWinForms.Core
                 try
                 {
                     paint.ColorFilter = tintFilter;
-                    if (scaleX != 1f || scaleY != 1f)
+                    // Misma transformación que RenderNodeTree: trasladar al
+                    // centro, rotar, escalar y volver.
+                    if (rotation != 0f || scaleX != 1f || scaleY != 1f)
                     {
                         canvas.Translate(centerX, centerY);
-                        canvas.Scale(scaleX, scaleY);
+                        if (rotation != 0f) canvas.RotateDegrees(rotation);
+                        if (scaleX != 1f || scaleY != 1f) canvas.Scale(scaleX, scaleY);
                         canvas.Translate(-centerX, -centerY);
                     }
                     canvas.DrawImage(image, x, y,

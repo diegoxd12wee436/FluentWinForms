@@ -156,11 +156,12 @@ namespace FluentWinForms.Core
         /// </summary>
         internal bool TryGetRootGlow(out SKImage? image, out float x, out float y,
             out float scaleX, out float scaleY, out float centerX, out float centerY,
-            out SKColorFilter? tintFilter)
+            out float rotation, out SKColorFilter? tintFilter)
         {
             image = null;
             x = y = centerX = centerY = 0f;
             scaleX = scaleY = 1f;
+            rotation = 0f;
             tintFilter = null;
 
             RenderNode? node = _visualNode;
@@ -174,6 +175,7 @@ namespace FluentWinForms.Core
             float ty = node.TranslateY;
             scaleX = node.ScaleX;
             scaleY = node.ScaleY;
+            rotation = node.Rotation;
 
             if (node.HoverProgress > 0)
             {
