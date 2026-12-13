@@ -403,8 +403,9 @@ namespace FluentWinForms.Core
             if (w <= 0 || h <= 0) return;
 
             EnsureSurface(w, h);
-            if (_surface == null) return;
+            if (_surface == null || _paint == null) return;
 
+            SKPaint paint = _paint;
             SKCanvas canvas = _surface.Canvas;
             canvas.Clear(SKColors.Transparent);
 
@@ -416,11 +417,15 @@ namespace FluentWinForms.Core
                     control.IsDisposed || !control.Visible) continue;
 
                 if (!control.TryGetRootGlow(out SKImage? image, out float x, out float y,
-                        out float scaleX, out float scaleY, out float centerX, out float centerY))
+                        out float scaleX, out float scaleY, out float centerX, out float centerY,
+                        out SKColorFilter? tintFilter))
                     continue;
 
                 drawn++;
                 canvas.Save();
+                // La máscara es blanca: el overlay aplica el mismo tinte que el
+                // canvas del control (filtro cacheado en el nodo, cero alloc).
+                paint.ColorFilter = tintFilter;
                 try
                 {
                     if (scaleX != 1f || scaleY != 1f)
@@ -430,10 +435,11 @@ namespace FluentWinForms.Core
                         canvas.Translate(-centerX, -centerY);
                     }
                     canvas.DrawImage(image, x, y,
-                        new SKSamplingOptions(SKFilterMode.Linear), _paint);
+                        new SKSamplingOptions(SKFilterMode.Linear), paint);
                 }
                 finally
                 {
+                    paint.ColorFilter = null;
                     canvas.Restore();
                 }
             }

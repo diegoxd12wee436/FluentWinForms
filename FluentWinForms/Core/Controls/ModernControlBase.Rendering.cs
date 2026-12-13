@@ -154,6 +154,44 @@ namespace FluentWinForms.Core
             return new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
         }
 
+        /// <summary>
+        /// Canal cuantizado a pasos de 8. El tinte cambia cada frame durante
+        /// una transición; cuantizarlo reduce la creación del filtro nativo a
+        /// uno cada 2-3 frames, y 1/32 de alfa no se distingue en un halo
+        /// difuminado.
+        /// </summary>
+        private static byte QuantizeTintChannel(byte value)
+        {
+            int q = (value + 4) & ~7;
+            return (byte)Math.Min(255, q);
+        }
+
+        /// <summary>
+        /// Filtro de tinte compartido por el canvas del control y el overlay
+        /// del glow: ambos dibujan la misma máscara blanca con el mismo color
+        /// efectivo, así el halo es continuo en el borde del HWND. Solo se usa
+        /// desde el hilo UI y de forma secuencial (paint del control y paint
+        /// del overlay), por eso compartir el filtro cacheado es seguro.
+        /// </summary>
+        internal static SKColorFilter EnsureShadowTintFilter(RenderNode node, Color tint)
+        {
+            Color quantized = Color.FromArgb(
+                QuantizeTintChannel(tint.A),
+                QuantizeTintChannel(tint.R),
+                QuantizeTintChannel(tint.G),
+                QuantizeTintChannel(tint.B));
+
+            if (node._cachedShadowTintFilter == null || node._lastShadowTint != quantized)
+            {
+                node._cachedShadowTintFilter?.Dispose();
+                node._cachedShadowTintFilter = SKColorFilter.CreateBlendMode(
+                    new SKColor(quantized.R, quantized.G, quantized.B, quantized.A),
+                    SKBlendMode.SrcIn);
+                node._lastShadowTint = quantized;
+            }
+            return node._cachedShadowTintFilter;
+        }
+
         // RUTA MAESTRA DE DIBUJADO
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -378,7 +416,6 @@ namespace FluentWinForms.Core
                     }
                 }
                 if (node.HoverState.Border.HasValue) bd.NormalColor = LerpColor(bd.NormalColor, node.HoverState.Border.Value.NormalColor, e);
-                if (node.HoverState.Shadow.HasValue) sh.Color = LerpColor(sh.Color, node.HoverState.Shadow.Value.Color, e);
                 if (node.HoverState.Opacity.HasValue) currentOpacity += (node.HoverState.Opacity.Value - currentOpacity) * e;
                 if (node.HoverState.Scale.HasValue)
                 {
@@ -412,7 +449,6 @@ namespace FluentWinForms.Core
                     }
                 }
                 if (node.PressState.Border.HasValue) bd.NormalColor = LerpColor(bd.NormalColor, node.PressState.Border.Value.NormalColor, e);
-                if (node.PressState.Shadow.HasValue) sh.Color = LerpColor(sh.Color, node.PressState.Shadow.Value.Color, e);
                 if (node.PressState.Opacity.HasValue) currentOpacity += (node.PressState.Opacity.Value - currentOpacity) * e;
                 if (node.PressState.Scale.HasValue)
                 {
@@ -433,7 +469,6 @@ namespace FluentWinForms.Core
             {
                 if (node.DisabledState.Background.HasValue) { bg = node.DisabledState.Background.Value; }
                 if (node.DisabledState.Border.HasValue) bd.NormalColor = node.DisabledState.Border.Value.NormalColor;
-                if (node.DisabledState.Shadow.HasValue) sh.Color = node.DisabledState.Shadow.Value.Color;
                 if (node.DisabledState.Opacity.HasValue) currentOpacity = node.DisabledState.Opacity.Value;
                 if (node.DisabledState.TextColor.HasValue) currentTextColor = node.DisabledState.TextColor.Value;
                 if (node.DisabledState.IconColor.HasValue) currentIconColor = node.DisabledState.IconColor.Value;
@@ -509,14 +544,13 @@ namespace FluentWinForms.Core
             var rect = new SKRect(node.Layout.Left, node.Layout.Top, node.Layout.Right, node.Layout.Bottom);
             _sharedPaint ??= new SKPaint();
 
-            // 6. SOMBRA — horneada UNA VEZ a una imagen cacheada. Por frame solo se blitea (sin recomponer el blur)
-            // 6. SOMBRA — horneada UNA VEZ a una imagen cacheada. Por frame solo se blitea (sin recomponer el blur)
-            if (sh.Radius > 0 && sh.Color.A > 0)
+            // 6. SOMBRA — máscara blanca horneada UNA VEZ (radio/offset/tamaño).
+            // El color del estado se aplica al dibujar: hover/press interpolan
+            // el tinte por frame sin rehornear el blur ni saltar al 50 %.
+            Color shadowTint = ResolveShadowColor(node);
+            if (sh.Radius > 0 && shadowTint.A > 0)
             {
-                Color stepColor = GetGlowStepColor(node);
-
                 bool filterDirty = node._cachedShadowFilter == null ||
-                    node._lastShadowColor != stepColor ||
                     node._lastShadowRadius != sh.Radius ||
                     node._lastShadowOffsetX != sh.OffsetX ||
                     node._lastShadowOffsetY != sh.OffsetY;
@@ -529,8 +563,7 @@ namespace FluentWinForms.Core
                     // controles transparentes/glass. El fade continuo lo da
                     // edgePad=0 (sin margen del HWND) + este filtro.
                     node._cachedShadowFilter = SKImageFilter.CreateDropShadowOnly(
-                            S(sh.OffsetX), S(sh.OffsetY), S(sh.Radius) / 2f, S(sh.Radius) / 2f, stepColor.ToSKColor());
-                    node._lastShadowColor = stepColor;
+                            S(sh.OffsetX), S(sh.OffsetY), S(sh.Radius) / 2f, S(sh.Radius) / 2f, SKColors.White);
                     node._lastShadowRadius = sh.Radius;
                     node._lastShadowOffsetX = sh.OffsetX;
                     node._lastShadowOffsetY = sh.OffsetY;
@@ -556,7 +589,7 @@ namespace FluentWinForms.Core
                         var bakeCanvas = bakeSurface.Canvas;
                         bakeCanvas.Clear(SKColors.Transparent);
 
-                        using (var bakePaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = SKColors.Black, ImageFilter = node._cachedShadowFilter })
+                        using (var bakePaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = SKColors.White, ImageFilter = node._cachedShadowFilter })
                         {
                             var bakeRect = new SKRect(padLeft, padTop, padLeft + rect.Width, padTop + rect.Height);
                             DrawNodeRoundRect(bakeCanvas, bakeRect, corners, bakePaint);
@@ -583,7 +616,24 @@ namespace FluentWinForms.Core
                 // (badge/translate) tapaba el halo del overlay y dejaba el
                 // "marco" rectangular con hueco en el borde superior.
                 if (node._cachedShadowImage != null)
-                    canvas.DrawImage(node._cachedShadowImage, rect.Left - node._lastShadowImagePadLeft, rect.Top - node._lastShadowImagePadTop, new SKSamplingOptions(SKFilterMode.Linear));
+                {
+                    node._cachedShadowPaint ??= new SKPaint { IsAntialias = true };
+                    try
+                    {
+                        node._cachedShadowPaint.ColorFilter = EnsureShadowTintFilter(node, shadowTint);
+                        canvas.DrawImage(node._cachedShadowImage,
+                            rect.Left - node._lastShadowImagePadLeft,
+                            rect.Top - node._lastShadowImagePadTop,
+                            new SKSamplingOptions(SKFilterMode.Linear),
+                            node._cachedShadowPaint);
+                    }
+                    finally
+                    {
+                        // Nunca dejar el paint apuntando a un filtro que un
+                        // bake posterior puede disponer.
+                        node._cachedShadowPaint.ColorFilter = null;
+                    }
+                }
             }
             // 🔥 INYECCIÓN 2: CRISTAL ÓPTICO — ZERO-ALLOC: paints/clip cacheados por nodo
             if (node.Acrylic.IsEnabled)
