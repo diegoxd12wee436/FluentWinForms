@@ -53,9 +53,10 @@ namespace FluentWinForms.Core
         private static int _refreshProbeBusy = 0;
         private static readonly long RefreshProbeIntervalTicks = Stopwatch.Frequency * 3; // 3 s
 
-        // Nombre GDI del último monitor conocido. Lo resuelve Register en el
-        // hilo UI; el bucle de render lo revalida cada 3 s con P/Invoke puro
-        // (sin tocar Controls desde el hilo de render).
+        // Nombre GDI del último monitor anclado. Lo resuelve Register en el
+        // hilo UI; el bucle lo revalida cada 3 s con P/Invoke puro para
+        // detectar cambios de modo del mismo monitor. Un cambio de monitor se
+        // re-ancla en el siguiente Register (inicio de ráfaga).
         private static string? _autoAnchorDevice;
 
         // Modo fijado por la app: -1 = automático, 0 = Unlocked, 60/120 = fijo.
@@ -150,7 +151,10 @@ namespace FluentWinForms.Core
         /// <summary>
         /// Ritmo configurado por la app. En modo automático devuelve
         /// <see cref="FpsMode.Unlocked"/>; la tasa efectiva está en
-        /// <see cref="RefreshRateHz"/>.
+        /// <see cref="RefreshRateHz"/>. En automático, asignar
+        /// <see cref="FpsMode.Unlocked"/> es un no-op (para no romper
+        /// `Mode = Mode`): desactiva antes <see cref="AutoRefreshEnabled"/>
+        /// para forzar Unlocked.
         /// </summary>
         public static FpsMode Mode
         {
@@ -237,10 +241,15 @@ namespace FluentWinForms.Core
                     !string.IsNullOrEmpty(device) &&
                     !string.Equals(device, _autoAnchorDevice, StringComparison.Ordinal))
                 {
-                    // Monitor distinto: forzar sondeo inmediato aunque el
-                    // caché de 3 s no haya vencido.
-                    _autoAnchorDevice = device;
-                    Interlocked.Exchange(ref _lastRefreshProbeTicks, 0);
+                    // Monitor distinto: forzar sondeo inmediato y invalidar
+                    // cualquier sondeo en vuelo del monitor anterior.
+                    lock (_pacingLock)
+                    {
+                        if (!_autoRefresh) return;
+                        _autoAnchorDevice = device;
+                        Interlocked.Increment(ref _pacingEpoch);
+                        Interlocked.Exchange(ref _lastRefreshProbeTicks, 0);
+                    }
                 }
             }
             catch { }
@@ -251,7 +260,9 @@ namespace FluentWinForms.Core
         /// <summary>
         /// Sondeo seguro desde cualquier hilo: solo P/Invoke, nunca toca
         /// controles. Se llama al registrar y cada 3 s dentro del bucle, así
-        /// un cambio de monitor también se corrige con una animación en curso.
+        /// un cambio de modo del monitor anclado también se corrige con una
+        /// animación en curso. Mover la ventana a otro monitor se re-ancla en
+        /// el siguiente Register (inicio de ráfaga).
         /// Si la detección falla se conserva el último refresco válido.
         /// </summary>
         private static void RefreshPacingFromDevice()
@@ -490,8 +501,8 @@ namespace FluentWinForms.Core
                         }
                     }
 
-                    // Re-sondea el monitor cada 3 s aunque haya una animación
-                    // larga en curso (mover la ventana entre monitores).
+                    // Re-sondea el refresco del monitor anclado cada 3 s aunque
+                    // haya una animación larga en curso (cambio de modo/VRR).
                     if (_autoRefresh) RefreshPacingFromDevice();
 
                     long targetTicks = Volatile.Read(ref _targetIntervalTicks);
@@ -564,21 +575,26 @@ namespace FluentWinForms.Core
                     // 🔥 FIX PASO 3: Pacing Híbrido de Alta Precisión (Bajo consumo de CPU)
                     if (effectiveTarget > TimeSpan.Zero)
                     {
-                        long frameTargetTicks = effectiveTarget.Ticks;
-                        long elapsedForFrameTicks = sw.ElapsedTicks - nowTicks;
-                        long waitTicks = frameTargetTicks - elapsedForFrameTicks;
+                        // effectiveTarget está en TimeSpan ticks (100 ns), pero
+                        // sw.ElapsedTicks usa la frecuencia de QPC, que no
+                        // siempre es 10 MHz: convertir evita un pacing
+                        // escalado en hardware con otra frecuencia.
+                        long frameTargetSwTicks =
+                            (long)(effectiveTarget.TotalSeconds * Stopwatch.Frequency);
+                        long elapsedForFrameSwTicks = sw.ElapsedTicks - nowTicks;
+                        long waitSwTicks = frameTargetSwTicks - elapsedForFrameSwTicks;
 
-                        if (waitTicks > 0)
+                        if (waitSwTicks > 0)
                         {
                             // Si nos sobra más de 2ms, usamos el WaitEvent bloqueante (0% CPU)
-                            if (waitTicks > TimeSpan.TicksPerMillisecond * 2)
+                            if (waitSwTicks > Stopwatch.Frequency / 500)
                             {
-                                int ms = (int)(waitTicks / TimeSpan.TicksPerMillisecond) - 1;
-                                _wakeEvent.Wait(ms);
+                                int ms = (int)(waitSwTicks * 1000L / Stopwatch.Frequency) - 1;
+                                if (ms > 0) _wakeEvent.Wait(ms);
                             }
 
                             // Si solo faltan migajas (< 2ms), cedemos el procesador sin quemar ciclos.
-                            if ((sw.ElapsedTicks - nowTicks) < frameTargetTicks)
+                            if ((sw.ElapsedTicks - nowTicks) < frameTargetSwTicks)
                             {
                                 Thread.Sleep(0); // o Thread.Yield();
                             }
