@@ -6,7 +6,7 @@ namespace FluentWinForms.Core
 {
     /// <summary>
     /// El motor de arranque fantasma. 
-    /// Se auto-ejecuta cuando la DLL se carga en memoria (Plug & Play real).
+    /// Se auto-ejecuta cuando la DLL se carga en memoria (Plug &amp; Play real).
     /// </summary>
     public static class FluentEngine
     {

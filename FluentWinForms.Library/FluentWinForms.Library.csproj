@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+		<UseWindowsForms>true</UseWindowsForms>
+		<LangVersion>12.0</LangVersion>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+
+		<!-- El motor se publica como FluentWinForms; el demo es otro assembly. -->
+		<AssemblyName>FluentWinForms</AssemblyName>
+		<RootNamespace>FluentWinForms</RootNamespace>
+
+		<GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+		<GenerateDocumentationFile>true</GenerateDocumentationFile>
+		<!-- CS1591: la API pública histórica no está 100% documentada.
+		     NU1701: SkiaSharp.Views.WindowsForms arrastra OpenTK 3.x (solo
+		     .NET Framework); el motor no usa OpenTK.
+		     CA2255: el ModuleInitializer es intencionado (Plug & Play). -->
+		<NoWarn>$(NoWarn);CS1591;NU1701;CA2255</NoWarn>
+	</PropertyGroup>
+
+	<!-- ==================== NUGet ==================== -->
+	<PropertyGroup>
+		<PackageId>FluentWinForms</PackageId>
+		<Version>1.0.0-beta.1</Version>
+		<Authors>Diego Alejandro Morales Saavedra</Authors>
+		<Company>FluentWinForms</Company>
+		<Product>FluentWinForms</Product>
+		<Description>Motor de UI Fluent para WinForms sobre SkiaSharp: blur real, glassmorphism, animaciones a la tasa del monitor, sombras y controles modernos sin XAML.</Description>
+		<PackageLicenseExpression>MIT</PackageLicenseExpression>
+		<PackageReadmeFile>README.md</PackageReadmeFile>
+		<PackageTags>winforms;fluent;skia;skiaSharp;acrylic;blur;glassmorphism;ui;desktop;windows</PackageTags>
+		<RepositoryUrl>https://github.com/diegoxd12wee436/FluentWinForms.git</RepositoryUrl>
+		<RepositoryType>git</RepositoryType>
+		<PublishRepositoryUrl>true</PublishRepositoryUrl>
+		<IncludeSymbols>true</IncludeSymbols>
+		<SymbolPackageFormat>snupkg</SymbolPackageFormat>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.SourceLink.GitHub" Version="8.0.0" PrivateAssets="All" />
+		<PackageReference Include="SkiaSharp" Version="4.148.0" />
+		<PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="4.148.0" />
+		<PackageReference Include="SkiaSharp.Views.WindowsForms" Version="4.148.0" />
+		<PackageReference Include="Svg.Skia" Version="5.1.1" />
+		<PackageReference Include="Vortice.Direct2D1" Version="3.8.3" />
+		<PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<None Include="..\README.md" Pack="true" PackagePath="\" Visible="false" />
+	</ItemGroup>
+
+</Project>

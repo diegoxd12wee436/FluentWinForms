@@ -40,3 +40,15 @@ jobs:
 
       - name: Test
         run: dotnet test FluentWinForms.slnx -c Release --no-build --no-restore
+
+      - name: Pack
+        run: dotnet pack FluentWinForms.Library/FluentWinForms.Library.csproj -c Release --no-build --no-restore -o artifacts
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-package
+          path: |
+            artifacts/*.nupkg
+            artifacts/*.snupkg
+          if-no-files-found: error

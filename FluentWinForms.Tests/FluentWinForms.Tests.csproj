@@ -8,6 +8,8 @@
 		<LangVersion>12.0</LangVersion>
 		<IsPackable>false</IsPackable>
 		<IsTestProject>true</IsTestProject>
+		<!-- Heredado de SkiaSharp.Views.WindowsForms (OpenTK 3.x). -->
+		<NoWarn>$(NoWarn);NU1701</NoWarn>
 	</PropertyGroup>
 
 	<ItemGroup>
@@ -17,7 +19,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<ProjectReference Include="..\FluentWinForms\FluentWinForms.csproj" />
+		<ProjectReference Include="..\FluentWinForms.Library\FluentWinForms.Library.csproj" />
 	</ItemGroup>
 
 </Project>

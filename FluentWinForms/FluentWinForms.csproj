@@ -11,22 +11,21 @@
 		<LangVersion>12.0</LangVersion>
 		<Nullable>enable</Nullable>
 
+		<!-- Demo: assembly propio, mismo namespace para conservar los
+		     recursos embebidos (FluentWinForms.Properties.Resources). -->
+		<AssemblyName>FluentWinForms.Demo</AssemblyName>
+		<RootNamespace>FluentWinForms</RootNamespace>
+		<IsPackable>false</IsPackable>
+
 		<GenerateAssemblyInfo>true</GenerateAssemblyInfo>
 		<GenerateResourceWarnOnBinaryFormatterUse>false</GenerateResourceWarnOnBinaryFormatterUse>
+		<!-- El demo hereda los paquetes de la librería; NU1701 viene de
+		     SkiaSharp.Views.WindowsForms (OpenTK 3.x solo .NET Framework). -->
 		<NoWarn>$(NoWarn);MSB3825;NU1701</NoWarn>
 	</PropertyGroup>
 
-	<PropertyGroup>
-		<ImplicitUsings>enable</ImplicitUsings>
-	</PropertyGroup>
-
 	<ItemGroup>
-		<PackageReference Include="SkiaSharp" Version="4.148.0" />
-		<PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="4.148.0" />
-		<PackageReference Include="SkiaSharp.Views.WindowsForms" Version="4.148.0" />
-		<PackageReference Include="Svg.Skia" Version="5.1.1" />
-		<PackageReference Include="Vortice.Direct2D1" Version="3.8.3" />
-		<PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+		<ProjectReference Include="..\FluentWinForms.Library\FluentWinForms.Library.csproj" />
 	</ItemGroup>
 
 	<ItemGroup>
