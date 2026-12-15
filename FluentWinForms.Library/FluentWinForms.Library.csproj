@@ -29,7 +29,8 @@
 		<Product>FluentWinForms</Product>
 		<Description>Motor de UI Fluent para WinForms sobre SkiaSharp: blur real, glassmorphism, animaciones a la tasa del monitor, sombras y controles modernos sin XAML.</Description>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
-		<PackageReadmeFile>README.md</PackageReadmeFile>
+		<PackageReadmeFile>README.nuget.md</PackageReadmeFile>
+		<PackageProjectUrl>https://github.com/diegoxd12wee436/FluentWinForms</PackageProjectUrl>
 		<PackageTags>winforms;fluent;skia;skiaSharp;acrylic;blur;glassmorphism;ui;desktop;windows</PackageTags>
 		<RepositoryUrl>https://github.com/diegoxd12wee436/FluentWinForms.git</RepositoryUrl>
 		<RepositoryType>git</RepositoryType>
@@ -49,7 +50,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<None Include="..\README.md" Pack="true" PackagePath="\" Visible="false" />
+		<None Include="..\README.nuget.md" Pack="true" PackagePath="\" Visible="false" />
 	</ItemGroup>
 
 </Project>

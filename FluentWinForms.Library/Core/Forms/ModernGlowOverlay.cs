@@ -298,7 +298,16 @@ namespace FluentWinForms.Core
                     BeginInvoke(new Action(() =>
                     {
                         System.Threading.Interlocked.Exchange(ref _renderQueuedFlag, 0);
-                        if (!IsDisposed && IsHandleCreated) RenderGlows();
+                        if (IsDisposed || !IsHandleCreated) return;
+                        try
+                        {
+                            RenderGlows();
+                        }
+                        catch
+                        {
+                            // Una excepción aquí escaparía al message pump y
+                            // cerraría la app (Skia nativo, OOM de superficie).
+                        }
                     }));
                 }
                 catch

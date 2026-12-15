@@ -45,6 +45,12 @@ namespace FluentWinForms.Core
         private static int _renderGeneration = 0;
         private static readonly object _lifecycleLock = new object();
 
+        // Mientras un Stop espera al hilo saliente, _isRunning sigue true para
+        // que un Start concurrente no cree un segundo hilo encima del que se
+        // está apagando. Al terminar el Join, el propio Stop reactiva el
+        // motor si entró un suscriptor en medio.
+        private static bool _stopping = false;
+
         // Pacing en ticks para lectura atómica desde el hilo de render.
         // 0 = Unlocked. Arranca a 60 Hz hasta que el primer Register detecte
         // el refresco real del monitor.
@@ -59,6 +65,7 @@ namespace FluentWinForms.Core
         private static volatile bool _autoRefresh = true;
         private static long _lastRefreshProbeTicks = 0;
         private static int _refreshProbeBusy = 0;
+        private static int _probeQueued = 0;
         private static readonly long RefreshProbeIntervalTicks = Stopwatch.Frequency * 3; // 3 s
 
         // Nombre GDI del último monitor anclado. Lo resuelve Register en el
@@ -341,15 +348,6 @@ namespace FluentWinForms.Core
         /// </summary>
         internal static void RefreshPacing(Control? anchor)
         {
-            // Guardar el HWND del ancla permite re-detectar el monitor desde el
-            // hilo de render con MonitorFromWindow (sin tocar el Control).
-            try
-            {
-                if (anchor != null && !anchor.IsDisposed && anchor.IsHandleCreated)
-                    Interlocked.Exchange(ref _autoAnchorHwnd, anchor.Handle.ToInt64());
-            }
-            catch { }
-
             if (!_autoRefresh) return;
 
             try
@@ -385,7 +383,12 @@ namespace FluentWinForms.Core
 
             try
             {
-                IntPtr monitor = MonitorFromWindow(new IntPtr(hwnd), MonitorDefaultToNearest);
+                IntPtr window = new IntPtr(hwnd);
+                // Un HWND destruido puede reutilizarse por otra ventana; sin
+                // esta comprobación MonitorFromWindow caería en el primario.
+                if (!IsWindow(window)) return null;
+
+                IntPtr monitor = MonitorFromWindow(window, MonitorDefaultToNearest);
                 if (monitor == IntPtr.Zero) return null;
 
                 var info = new MonitorInfoEx { cbSize = (uint)Marshal.SizeOf<MonitorInfoEx>() };
@@ -416,8 +419,33 @@ namespace FluentWinForms.Core
         [DllImport("user32.dll")]
         private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
 
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfoEx lpmi);
+
+        /// <summary>
+        /// Lanza el sondeo de pacing al thread pool como máximo una vez por
+        /// intervalo. El bucle de render no debe pagar QueryDisplayConfig.
+        /// </summary>
+        private static void MaybeQueuePacingProbe()
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (now - Interlocked.Read(ref _lastRefreshProbeTicks) < RefreshProbeIntervalTicks) return;
+            if (Interlocked.Exchange(ref _probeQueued, 1) != 0) return;
+
+            ThreadPool.QueueUserWorkItem(static _ =>
+            {
+                try { RefreshPacingFromDevice(); }
+                catch (Exception ex)
+                {
+                    // Una excepción sin capturar en el pool termina el proceso.
+                    try { Trace.TraceError($"[AnimationManager] Pacing probe: {ex}"); } catch { }
+                }
+                finally { Volatile.Write(ref _probeQueued, 0); }
+            });
+        }
 
         /// <summary>
         /// Sondeo seguro desde cualquier hilo: solo P/Invoke, nunca toca
@@ -541,39 +569,48 @@ namespace FluentWinForms.Core
             }
         }
 
+        /// <summary>
+        /// Detiene el hilo de render. Si quedan suscriptores (o entró uno
+        /// durante el apagado) el motor se reactiva solo: para apagarlo de
+        /// verdad usa <see cref="Shutdown"/> o desregistra los controles.
+        /// </summary>
         public static void Stop()
         {
             Thread? thread;
             int stopGeneration;
             lock (_lifecycleLock)
             {
-                if (!_isRunning) return;
+                // _isRunning sigue true durante el Join: un Start concurrente
+                // no puede crear un segundo hilo sobre el que aún se apaga.
+                if (!_isRunning || _stopping) return;
+                _stopping = true;
 
                 // Invalidar la generación antes de despertar: el hilo sale del
                 // bucle y, si ya había uno nuevo, no toca su estado.
                 stopGeneration = Interlocked.Increment(ref _renderGeneration);
                 _wakeEvent.Set();
-
                 thread = _renderThread;
-                _renderThread = null;
-                _isRunning = false;
             }
 
-            // Join fuera del lock: un Stop desde el hilo de render o un
-            // Start concurrente no puede bloquearse esperando al que sale.
+            // Join fuera del lock: un Stop desde el hilo de render no puede
+            // esperarse a sí mismo.
             if (thread != null && thread != Thread.CurrentThread)
             {
                 try { thread.Join(1000); } catch { }
             }
 
-            // Si nadie arrancó un hilo nuevo mientras esperábamos, restaurar
-            // la resolución del sistema. Con un Start concurrente manda el
-            // nuevo (su SetTimePeriod no debe quedar anulado por el viejo).
             lock (_lifecycleLock)
             {
+                _renderThread = null;
+                _isRunning = false;
+                _stopping = false;
                 if (Volatile.Read(ref _renderGeneration) == stopGeneration)
                     RestoreTimePeriod();
             }
+
+            // Carrera Register/Unregister: si un suscriptor entró mientras se
+            // apagaba, nadie más va a arrancar el motor; lo hacemos aquí.
+            if (_activeSubs.Length > 0) Start();
         }
 
         private static void UpdateActiveSubsArray()
@@ -626,18 +663,40 @@ namespace FluentWinForms.Core
             if (anchor == null && c.IsHandleCreated) anchor = c;
             RefreshPacing(anchor);
 
-            bool start;
             lock (_lock)
             {
-                for (int i = 0; i < _subsMaster.Count; i++) if (_subsMaster[i].TryGetTarget(out var t) && ReferenceEquals(t, c)) return;
-                _subsMaster.Add(new WeakReference<ModernControlBase>(c));
-                UpdateActiveSubsArray();
-                start = !_isRunning;
+                // El HWND se guarda en el mismo lock que la suscripción: un
+                // Unregister concurrente no puede borrarlo cuando ya hay un
+                // control nuevo (la comprobación de "quedan suscriptores" y
+                // el clear son atómicos respecto a este bloque).
+                try
+                {
+                    if (anchor != null && !anchor.IsDisposed && anchor.IsHandleCreated)
+                        Interlocked.Exchange(ref _autoAnchorHwnd, anchor.Handle.ToInt64());
+                }
+                catch { }
+
+                bool known = false;
+                for (int i = 0; i < _subsMaster.Count; i++)
+                {
+                    if (_subsMaster[i].TryGetTarget(out var t) && ReferenceEquals(t, c))
+                    {
+                        known = true;
+                        break;
+                    }
+                }
+
+                if (!known)
+                {
+                    _subsMaster.Add(new WeakReference<ModernControlBase>(c));
+                    UpdateActiveSubsArray();
+                }
             }
 
             // Start fuera del lock de suscriptores: su Join (en Stop) nunca
-            // puede cruzarse con una lista bloqueada.
-            if (start) Start();
+            // puede cruzarse con una lista bloqueada. Es idempotente y cubre
+            // el caso de que el motor se haya apagado con el control vivo.
+            Start();
         }
 
         public static void Unregister(ModernControlBase c)
@@ -658,6 +717,12 @@ namespace FluentWinForms.Core
                 }
                 if (changed) UpdateActiveSubsArray();
                 stop = _subsMaster.Count == 0;
+                if (stop)
+                {
+                    // Atómico con Register: si otro control entró, este bloque
+                    // no puede borrar el HWND que Register acaba de guardar.
+                    Interlocked.Exchange(ref _autoAnchorHwnd, 0);
+                }
             }
 
             // Stop (Join incluido) fuera del lock: el hilo de render puede
@@ -671,6 +736,7 @@ namespace FluentWinForms.Core
             {
                 _subsMaster.Clear();
                 UpdateActiveSubsArray();
+                Interlocked.Exchange(ref _autoAnchorHwnd, 0);
             }
             Stop();
         }
@@ -697,18 +763,27 @@ namespace FluentWinForms.Core
 
                     if (currentSubs.Length == 0)
                     {
-                        // Solo el hilo vigente puede apagar el motor: uno viejo
-                        // no debe pisar el estado de la generación nueva. El
-                        // lock serializa con Start (timePeriod incluido).
+                        // Solo el hilo vigente puede apagar el motor, y solo si
+                        // de verdad no quedan suscriptores: entre el snapshot y
+                        // este lock un Register pudo añadir uno. En ese caso se
+                        // sigue vivo (nadie más arrancaría este hilo).
+                        bool exit;
                         lock (_lifecycleLock)
                         {
-                            if (generation == Volatile.Read(ref _renderGeneration))
+                            exit = generation == Volatile.Read(ref _renderGeneration) &&
+                                   _activeSubs.Length == 0;
+                            if (exit)
                             {
                                 _isRunning = false;
                                 RestoreTimePeriod();
                             }
                         }
-                        return;
+                        if (exit) return;
+
+                        _wakeEvent.Wait(1);
+                        _wakeEvent.Reset();
+                        lastTicks = sw.ElapsedTicks;
+                        continue;
                     }
 
                     if (_pauseWhenAllHidden)
@@ -733,7 +808,9 @@ namespace FluentWinForms.Core
 
                     // Re-sondea el refresco del monitor anclado cada 3 s aunque
                     // haya una animación larga en curso (cambio de modo/VRR).
-                    if (_autoRefresh) RefreshPacingFromDevice();
+                    // El P/Invoke va a un hilo del pool: QDC puede bloquear y
+                    // no debe robarle tiempo al frame.
+                    if (_autoRefresh) MaybeQueuePacingProbe();
 
                     long targetTicks = Volatile.Read(ref _targetIntervalTicks);
                     TimeSpan effectiveTarget = targetTicks > 0

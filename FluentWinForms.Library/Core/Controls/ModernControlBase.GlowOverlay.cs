@@ -1,7 +1,6 @@
 #nullable enable
 using System;
 using System.Drawing;
-using System.Threading;
 using System.Windows.Forms;
 using SkiaSharp;
 
@@ -24,7 +23,6 @@ namespace FluentWinForms.Core
 
         private Control? _overlayAttachParent;
         private EventHandler? _overlayAttachHandler;
-        private int _overlayNotifyQueued;
 
         protected override void OnParentChanged(EventArgs e)
         {
@@ -119,29 +117,15 @@ namespace FluentWinForms.Core
             Control? parent = Parent;
             if (parent == null) return;
 
-            // El tick de animación corre en el hilo de render. Request lee el
-            // diccionario de overlays y Attach muta Controls: ambos deben
-            // ejecutarse en el hilo UI. Los posts se coalescen para no crear
-            // un BeginInvoke por frame.
-            if (InvokeRequired)
-            {
-                if (Interlocked.Exchange(ref _overlayNotifyQueued, 1) == 1) return;
-                try
-                {
-                    parent.BeginInvoke(new Action(() =>
-                    {
-                        Interlocked.Exchange(ref _overlayNotifyQueued, 0);
-                        if (!IsDisposed) NotifyGlowOverlay();
-                    }));
-                }
-                catch
-                {
-                    Interlocked.Exchange(ref _overlayNotifyQueued, 0);
-                }
-                return;
-            }
-
+            // Request solo consulta el ConditionalWeakTable (thread-safe) y
+            // RequestRender coalesce por overlay: N controles animando en el
+            // mismo padre producen UN BeginInvoke por frame, no N renders.
             ModernGlowOverlay.Request(parent);
+
+            // Attach muta Controls: solo puede correr en el hilo UI. Si llega
+            // desde el render thread se reintenta en el siguiente aviso.
+            if (InvokeRequired) return;
+
             // Un glow configurado después de estar parentado también debe
             // crear el overlay sin intervención del usuario.
             if (HasGlow && !DesignMode && ModernGlowOverlay.Enabled &&

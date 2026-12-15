@@ -19,7 +19,10 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          # .slnx necesita SDK 9.0.200+; el runtime 8 ejecuta los tests net8.0.
+          dotnet-version: |
+            8.0.x
+            9.0.x
 
       - name: Cache NuGet
         uses: actions/cache@v4

@@ -26,9 +26,24 @@ namespace FluentWinForms.Core
         {
             if (!Enabled || IsDisposed) return;
 
-            RenderNode? node = _visualNode;
+            // Mismo nodo que dispararía el ratón: el pulsado/bajo el cursor o,
+            // si no hay puntero, el primero del árbol con acción configurada.
+            RenderNode? node = _currentPressedNode ?? _currentHoveredNode ?? FindActionableNode(_visualNode);
             node?.OnClickAction?.Invoke(node);
             OnClick(EventArgs.Empty);
+        }
+
+        private static RenderNode? FindActionableNode(RenderNode? node)
+        {
+            if (node == null) return null;
+            if (node.OnClickAction != null) return node;
+
+            for (int i = 0; i < node.Children.Count; i++)
+            {
+                RenderNode? found = FindActionableNode(node.Children[i]);
+                if (found != null) return found;
+            }
+            return null;
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -61,6 +76,11 @@ namespace FluentWinForms.Core
             {
                 get
                 {
+                    // El AccessibleRole público de Control manda si la app lo
+                    // fijó explícitamente (permite etiquetas, paneles...).
+                    AccessibleRole configured = _owner.AccessibleRole;
+                    if (configured != AccessibleRole.Default) return configured;
+
                     AccessibleRole role = _owner.AccessibilityRole;
                     return role != AccessibleRole.Default ? role : base.Role;
                 }
@@ -78,9 +98,14 @@ namespace FluentWinForms.Core
             }
 
             public override string? DefaultAction
-                => _owner.AccessibilityRole == AccessibleRole.PushButton
-                    ? "Presionar"
-                    : base.DefaultAction;
+            {
+                get
+                {
+                    AccessibleRole role = _owner.AccessibleRole;
+                    if (role == AccessibleRole.Default) role = _owner.AccessibilityRole;
+                    return role == AccessibleRole.PushButton ? "Presionar" : base.DefaultAction;
+                }
+            }
 
             public override void DoDefaultAction()
             {

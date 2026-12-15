@@ -14,6 +14,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices; // 🔥 INYECCIÓN: Para CopyMemory
+using System.Threading;
 using System.Windows.Forms;
 
 namespace FluentWinForms.Core
@@ -204,6 +205,12 @@ namespace FluentWinForms.Core
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+
+            // Un BeginInvoke pendiente pudo descartarse al recrear/destruir el
+            // handle: sin este reset el flag quedaría en 1 y se ignorarían
+            // todos los cambios de tema futuros.
+            Interlocked.Exchange(ref _themeUpdateQueued, 0);
+
             // DeviceDpi ya es válido tras crear el handle: evita un HDC GDI
             // (CreateGraphics) solo para leer el DPI.
             int dpi = DeviceDpi;
@@ -219,13 +226,38 @@ namespace FluentWinForms.Core
             AppTheme.ThemeChanged += OnThemeChanged;
         }
 
+        private int _themeUpdateQueued;
+
         private void OnThemeChanged()
         {
+            if (IsDisposed) return;
+
+            // ApplyTheme y SystemEvents.UserPreferenceChanged pueden llegar
+            // desde un hilo ajeno. ClearCaches libera filtros Skia e Update()
+            // lanza WM_PAINT: ambos chocarían con el hilo UI que está pintando.
+            if (InvokeRequired)
+            {
+                if (Interlocked.Exchange(ref _themeUpdateQueued, 1) == 1) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        Interlocked.Exchange(ref _themeUpdateQueued, 0);
+                        if (!IsDisposed) OnThemeChanged();
+                    }));
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _themeUpdateQueued, 0);
+                }
+                return;
+            }
+
             ClearCaches();
             // Repintar en el acto antes de avisar al overlay: si el tema
             // reconstruye el árbol, la sombra se rehornea aquí y el overlay
             // recibe una imagen válida (antes pintaba un frame vacío).
-            if (!IsDisposed && IsHandleCreated && Visible)
+            if (IsHandleCreated && Visible)
             {
                 try { Update(); } catch { }
             }

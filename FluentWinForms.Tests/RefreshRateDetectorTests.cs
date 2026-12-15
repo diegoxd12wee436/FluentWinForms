@@ -34,8 +34,13 @@ namespace FluentWinForms.Tests
         [Fact]
         public void ExactRateIsCoherentWithTheIntegerFallback()
         {
-            bool exact = RefreshRateDetector.TryDetectDeviceExact(null, out double hz);
-            bool integer = RefreshRateDetector.TryDetectDevice(null, out int integerHz);
+            // El mismo monitor en ambas llamadas: con dos pantallas, null en
+            // QueryDisplayConfig devuelve el primer path activo y EnumDisplay
+            // el primario (tasas distintas y test falso-negativo).
+            string? device = System.Windows.Forms.Screen.PrimaryScreen?.DeviceName;
+
+            bool exact = RefreshRateDetector.TryDetectDeviceExact(device, out double hz);
+            bool integer = RefreshRateDetector.TryDetectDevice(device, out int integerHz);
 
             if (exact) Assert.InRange(hz, 23.5, 500.5);
             if (exact && integer) Assert.InRange(Math.Abs(hz - integerHz), 0.0, 1.0);
