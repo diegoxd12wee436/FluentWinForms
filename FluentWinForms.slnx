@@ -2,4 +2,5 @@
   <Project Path="FluentWinForms.Library/FluentWinForms.Library.csproj" />
   <Project Path="FluentWinForms/FluentWinForms.csproj" />
   <Project Path="FluentWinForms.Tests/FluentWinForms.Tests.csproj" />
+  <Project Path="samples/CustomControls/CustomControls.csproj" />
 </Solution>

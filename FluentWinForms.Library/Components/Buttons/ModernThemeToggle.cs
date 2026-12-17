@@ -35,9 +35,9 @@ namespace FluentWinForms.Custom_Buttons
     [DefaultProperty("IsChecked")]
     public class ModernThemeToggle : ModernControlBase
     {
-        internal override AccessibleRole AccessibilityRole => AccessibleRole.CheckButton;
+        protected override AccessibleRole AccessibilityRole => AccessibleRole.CheckButton;
 
-        internal override AccessibleStates AccessibilityState
+        protected override AccessibleStates AccessibilityState
             => IsChecked ? AccessibleStates.Checked : AccessibleStates.None;
 
         // 🔥 INYECCIÓN 2: CopyMemory P/Invoke — misma velocidad que unsafe, cero flags de antivirus

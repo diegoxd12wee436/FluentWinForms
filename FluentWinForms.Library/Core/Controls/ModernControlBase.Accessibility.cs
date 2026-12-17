@@ -11,9 +11,9 @@ namespace FluentWinForms.Core
         /// controles interactivos lo sobrescriben (botón, check...); un
         /// contenedor se queda como Client.
         /// </summary>
-        internal virtual AccessibleRole AccessibilityRole => AccessibleRole.Client;
+        protected virtual AccessibleRole AccessibilityRole => AccessibleRole.Client;
 
-        internal virtual AccessibleStates AccessibilityState => AccessibleStates.None;
+        protected virtual AccessibleStates AccessibilityState => AccessibleStates.None;
 
         protected override AccessibleObject CreateAccessibilityInstance()
             => new ModernControlAccessibleObject(this);
@@ -22,7 +22,7 @@ namespace FluentWinForms.Core
         /// Acción por defecto del control (Enter/Espacio y lectores de
         /// pantalla). Replica el clic del ratón: acción del nodo + evento Click.
         /// </summary>
-        internal virtual void PerformAccessibleAction()
+        protected virtual void PerformAccessibleAction()
         {
             if (!Enabled || IsDisposed) return;
 

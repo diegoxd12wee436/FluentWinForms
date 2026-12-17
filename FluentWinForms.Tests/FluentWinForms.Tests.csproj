@@ -20,6 +20,9 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\FluentWinForms.Library\FluentWinForms.Library.csproj" />
+		<!-- El control de ejemplo vive en su propio proyecto sin acceso a
+		     internals: si la API publica no basta, el build falla aqui. -->
+		<ProjectReference Include="..\samples\CustomControls\CustomControls.csproj" />
 	</ItemGroup>
 
 </Project>

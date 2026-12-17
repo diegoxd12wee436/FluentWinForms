@@ -97,6 +97,35 @@ Puedes usar `F.Button(...)` o `FluentElement.Design(...)`; ambos devuelven el co
 
 ---
 
+## 🧩 Crear tu propio control
+
+No hace falta heredar del motor: puedes dibujar tu propia forma, limitar la zona de clic y recibir el arrastre con tres hooks.
+
+```csharp
+float value = 0.4f;
+
+var slider = FluentElement.Design("slider")
+    .Layout(24, 24, 220, 48)
+    .Draw(ctx => ctx
+        .Line(24, 24, ctx.Width - 24, 24, "#365164", 2)
+        .Circle(24 + ((ctx.Width - 48) * value), 24, 8, "#6BA9CC"))
+    .HitTest(p => Math.Abs(p.X - (24 + (220 - 48) * value)) <= 14)
+    .OnPointer(e =>
+    {
+        if (e.Kind == FluentPointerEventKind.Moved)
+            value = Math.Clamp((e.ScenePosition.X - 24) / 172f, 0f, 1f);
+    })
+    .Apply(this);
+```
+
+- `Draw` recibe un `FluentDrawContext` en DIPs (`Line`, `Circle`, `Rectangle`, `Polygon`, `Arc`, `Text`).
+- `HitTest` limita el impacto a la forma del thumb; fuera de ella el nodo no responde.
+- `OnPointer` entrega `Entered/Moved/Exited/Pressed/Released/Canceled` con captura. `e.Handled = true` al soltar evita el clic tras un arrastre.
+
+Para controles con propiedades y accesibilidad, hereda de `ModernControlBase` y sobrescribe `PaintSkia` + `CustomAnimationLoop`. El gauge completo está en [`samples/CustomControls/GaugeControl.cs`](samples/CustomControls/GaugeControl.cs) y la guía en [`docs/crear-controles.md`](docs/crear-controles.md).
+
+---
+
 ## ✨ Glow CSS con overlay Skia (automático)
 
 El glow de los `FluentElement` se dibuja en una **ventana hija layered** detrás de los controles, con Skia y sin GDI+. Se activa solo: cuando un control con `.Glow(...)` o una sombra visible se agrega a un padre, el overlay se crea automáticamente. No hace falta configurarlo.
@@ -203,6 +232,35 @@ var deleteButton = F.Button("btn-delete")
 ```
 
 Both approaches use the same fluent styling API and add the resulting `FluentElement` to the parent passed to `.Apply(...)`.
+
+---
+
+## 🧩 Build your own control
+
+You don't need to inherit from the engine: draw your own shape, restrict the hit area and receive drag events with three hooks.
+
+```csharp
+float value = 0.4f;
+
+var slider = FluentElement.Design("slider")
+    .Layout(24, 24, 220, 48)
+    .Draw(ctx => ctx
+        .Line(24, 24, ctx.Width - 24, 24, "#365164", 2)
+        .Circle(24 + ((ctx.Width - 48) * value), 24, 8, "#6BA9CC"))
+    .HitTest(p => Math.Abs(p.X - (24 + (220 - 48) * value)) <= 14)
+    .OnPointer(e =>
+    {
+        if (e.Kind == FluentPointerEventKind.Moved)
+            value = Math.Clamp((e.ScenePosition.X - 24) / 172f, 0f, 1f);
+    })
+    .Apply(this);
+```
+
+- `Draw` receives a `FluentDrawContext` in DIPs (`Line`, `Circle`, `Rectangle`, `Polygon`, `Arc`, `Text`).
+- `HitTest` limits the hit area to the thumb shape; outside it the node does not respond.
+- `OnPointer` delivers `Entered/Moved/Exited/Pressed/Released/Canceled` with capture. Set `e.Handled = true` on release to suppress the click after a drag.
+
+For class-based controls with properties and accessibility, derive from `ModernControlBase` and override `PaintSkia` + `CustomAnimationLoop`. The full gauge lives in [`samples/CustomControls/GaugeControl.cs`](samples/CustomControls/GaugeControl.cs) and the guide in [`docs/crear-controles.md`](docs/crear-controles.md).
 
 ## ✨ CSS glow with a Skia overlay (automatic)
 

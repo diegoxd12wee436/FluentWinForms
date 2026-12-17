@@ -12,7 +12,7 @@ namespace FluentWinForms.Core
     /// Fluent API de FluentWinForms — Minimalista y Dev-Friendly.
     /// </summary>
     // 🔥 EL TRUCO: La clase entera ahora sabe qué control está construyendo (T)
-    public sealed class ControlBuilder<T> where T : ModernControlBase
+    public sealed partial class ControlBuilder<T> where T : ModernControlBase
     {
         private readonly RenderNode _node;
         private readonly T? _hostControl; // Guarda el control real (ej: FluentElement)

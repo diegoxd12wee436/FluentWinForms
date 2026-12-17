@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
@@ -361,7 +362,7 @@ namespace FluentWinForms.Core
             maxTop = Math.Max(maxTop, radius + Math.Max(0f, -oy));
             maxBottom = Math.Max(maxBottom, radius + Math.Max(0f, oy));
         }
-        private void StartAnimation()
+        protected void StartAnimation()
         {
             if (!_isAnimating && !DesignMode)
             {
@@ -545,7 +546,7 @@ namespace FluentWinForms.Core
 
 
         // 🔥 FIX 1: BOUNDING BOX CULLING (Optimización extrema de CPU == Menos consumo RAM)
-        private RenderNode? HitTest(RenderNode node, PointF pt)
+        private RenderNode? HitTest(RenderNode node, PointF pt, List<RenderNode>? chain = null)
         {
             if (!node.IsVisible) return null;
 
@@ -553,11 +554,27 @@ namespace FluentWinForms.Core
             // ignoramos automáticamente a este nodo y a todos sus cientos de hijos.
             if (!node.Layout.Contains(pt)) return null;
 
+            chain?.Add(node);
+            int mark = chain != null ? chain.Count - 1 : 0;
+
             // Si el mouse SÍ está adentro, revisamos a los hijos de arriba hacia abajo (Z-Index)
             for (int i = node.Children.Count - 1; i >= 0; i--)
             {
-                var hit = HitTest(node.Children[i], pt);
+                var hit = HitTest(node.Children[i], pt, chain);
                 if (hit != null) return hit; // Si tocamos un hijo, devolvemos el hijo
+            }
+
+            // Predicado de forma: si el punto no cae en la forma declarada, el
+            // nodo deja de ser objetivo y el padre puede quedarse con el impacto.
+            var predicate = node.HitTestPredicate;
+            if (predicate != null)
+            {
+                var local = new PointF(pt.X - node.Layout.X, pt.Y - node.Layout.Y);
+                if (!predicate(local))
+                {
+                    if (chain != null) chain.RemoveRange(mark, chain.Count - mark);
+                    return null;
+                }
             }
 
             // Si ningún hijo fue tocado, significa que tocamos el fondo de este nodo padre y adios papu XD
@@ -572,7 +589,8 @@ namespace FluentWinForms.Core
             if (_visualNode != null)
             {
                 var localPt = new PointF(e.Location.X - EngineOffset.X - this.TranslateX, e.Location.Y - EngineOffset.Y - this.TranslateY);
-                var hit = HitTest(_visualNode, localPt);
+                _pointerChain.Clear();
+                var hit = HitTest(_visualNode, localPt, _pointerChain);
                 if (hit != _currentHoveredNode)
                 {
                     if (_currentHoveredNode != null)
@@ -594,6 +612,9 @@ namespace FluentWinForms.Core
                     }
                     StartAnimation(); // Activa el motor para que anime el progreso
                 }
+
+                // Eventos de puntero por nodo (Entered/Moved/Exited) con burbujeo.
+                UpdatePointerMove(localPt, e.Button);
             }
 
             if (!_isHoveringInternal)
@@ -615,7 +636,20 @@ namespace FluentWinForms.Core
                     _currentHoveredNode = null;
                 }
                 _isHoveringInternal = false;
-                _isMouseDownInternal = false;
+
+                // Con el botón pulsado, WinForms mantiene la captura: salir del
+                // control no cancela el arrastre ni dispara Exited.
+                if (_pointerPressedNode == null)
+                {
+                    _isMouseDownInternal = false;
+
+                    if (_pointerTarget != null)
+                    {
+                        DispatchPointer(_pointerTarget, FluentPointerEventKind.Exited, _lastPointerScene, MouseButtons.None, isOver: false);
+                        _pointerTarget = null;
+                    }
+                }
+
                 StartAnimation();
             }
             base.OnMouseLeave(e);
@@ -639,11 +673,27 @@ namespace FluentWinForms.Core
 
                 if (_visualNode != null)
                 {
-                    var hit = HitTest(_visualNode, localPt);
+                    _pointerChain.Clear();
+                    var hit = HitTest(_visualNode, localPt, _pointerChain);
                     if (hit != null)
                     {
                         _currentPressedNode = hit;
                         _currentPressedNode.IsPressed = true;
+
+                        // Captura: el nodo presionado manda aunque el puntero salga.
+                        _pointerPressedNode = hit;
+                        _pointerTarget = FindPointerTarget();
+                        _lastPointerScene = localPt;
+                        DispatchPointer(_pointerTarget, FluentPointerEventKind.Pressed, localPt, e.Button, isOver: true);
+
+                        // El arrastre declarativo debe seguir recibiendo Moved y
+                        // Released fuera del control: capturamos solo cuando el
+                        // nodo tiene handler, para no alterar el clic clásico.
+                        if (_pointerTarget?.PointerHandler != null && !Capture)
+                        {
+                            _pointerCapturedByNode = true;
+                            Capture = true;
+                        }
                     }
                 }
 
@@ -666,14 +716,42 @@ namespace FluentWinForms.Core
             {
                 _isMouseDownInternal = false;
 
+                var localPt = ToLocalPoint(e.Location);
+                bool handled = false;
+
+                // Released antes del clic: el handler puede suprimir el OnClick
+                // con Handled = true (por ejemplo, al terminar un arrastre).
+                if (_pointerPressedNode != null)
+                {
+                    bool over = IsPointOverNode(_pointerPressedNode, localPt);
+                    handled = DispatchPointer(_pointerTarget, FluentPointerEventKind.Released, localPt, e.Button, over);
+                }
+
+                _pointerPressedNode = null;
+
                 if (_currentPressedNode != null)
                 {
                     _currentPressedNode.IsPressed = false;
-                    if (_currentPressedNode.Layout.Contains(ToLocalPoint(e.Location)))
+                    if (!handled && IsPointOverNode(_currentPressedNode, localPt))
                     {
                         _currentPressedNode.OnClickAction?.Invoke(_currentPressedNode);
                     }
                     _currentPressedNode = null;
+                }
+
+                // Suelta la captura del motor antes de avisar Exited, para que
+                // OnMouseCaptureChanged no lo interprete como captura perdida.
+                if (_pointerCapturedByNode)
+                {
+                    _pointerCapturedByNode = false;
+                    if (Capture) Capture = false;
+                }
+
+                // Soltar fuera de la forma del nodo cierra el gesto con Exited.
+                if (_pointerTarget != null && !IsPointOverNode(_pointerTarget, localPt))
+                {
+                    DispatchPointer(_pointerTarget, FluentPointerEventKind.Exited, localPt, MouseButtons.None, isOver: false);
+                    _pointerTarget = null;
                 }
 
                 StartAnimation();

@@ -280,6 +280,17 @@ namespace FluentWinForms.Core
                     if (_visualNode != null)
                     {
                         RenderNodeTree(_skCanvas, _visualNode);
+
+                        // Capa final de la clase: permite combinar el árbol
+                        // declarativo con dibujo propio (gauge + nodos, etc.).
+                        if (_cachedClipPath == null) UpdateCachedClipPath();
+                        if (_cachedClipPath != null)
+                        {
+                            _skCanvas.Save();
+                            _skCanvas.ClipPath(_cachedClipPath, SKClipOperation.Intersect, true);
+                            PaintSkia(_skCanvas, contentRectSK, paddedRectSK);
+                            _skCanvas.Restore();
+                        }
                     }
                     else
                     {
@@ -387,6 +398,43 @@ namespace FluentWinForms.Core
             }
             _paintRetryTimer.Stop();
             _paintRetryTimer.Start();
+        }
+
+        /// <summary>
+        /// Dibuja el delegado propio del nodo con un canvas local: trasladado al
+        /// origen del nodo y recortado a su rect. Un fallo del delegado se
+        /// registra y no interrumpe el resto del árbol.
+        /// </summary>
+        private void DrawNodeCustom(SKCanvas canvas, RenderNode node, SKRect rect)
+        {
+            var draw = node.DrawAction;
+            if (draw == null) return;
+
+            var ctx = new FluentDrawContext(
+                canvas,
+                rect.Width,
+                rect.Height,
+                _dpiScale,
+                node.IsHovered,
+                node.IsPressed,
+                IsFocusedControl,
+                Enabled && node.Enabled);
+
+            canvas.Save();
+            try
+            {
+                canvas.Translate(rect.Left, rect.Top);
+                canvas.ClipRect(new SKRect(0, 0, rect.Width, rect.Height), SKClipOperation.Intersect, true);
+                draw(ctx);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError($"[ModernControl API] Error en DrawAction: {ex.Message}");
+            }
+            finally
+            {
+                canvas.Restore();
+            }
         }
 
         // 🔥 FIX DEBILIDAD 1: Renderizado Interpolado (Suavizado de estados)
@@ -880,6 +928,11 @@ namespace FluentWinForms.Core
                 _sharedPaint.ColorFilter = null;
             }
 
+            // 9.6 DIBUJO PROPIO DEL NODO — tras fondo/imagen y antes de texto/hijos.
+            // El delegado recibe DIPs y un canvas ya trasladado y recortado.
+            if (!node.DrawOverChildren)
+                DrawNodeCustom(canvas, node, rect);
+
             // 🔥 10.  TEXTO ALINEADO, WORDWRAP Y DECORACIONES MAS SVG  
             var textRect = rect;
             if (node.SvgPicture != null && node.IconPosition != IconAlign.Center)
@@ -1059,6 +1112,11 @@ namespace FluentWinForms.Core
                 foreach (var child in node.Children) RenderNodeTree(canvas, child);
                 canvas.Restore();
             }
+
+            // 11.4 DIBUJO PROPIO SOBRE LOS HIJOS — para bordes, agujas o badges
+            // que deben quedar por encima del contenido del nodo.
+            if (node.DrawOverChildren)
+                DrawNodeCustom(canvas, node, rect);
 
             // 11.5 BORDE ASIMÉTRICO — al final para que el borde interior no
             // quede tapado por la imagen estirada o por hijos con padding 0.

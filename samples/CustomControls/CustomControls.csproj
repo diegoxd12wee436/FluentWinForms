@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+		<UseWindowsForms>true</UseWindowsForms>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<LangVersion>12.0</LangVersion>
+		<RootNamespace>FluentWinForms.Samples</RootNamespace>
+		<IsPackable>false</IsPackable>
+		<!-- Igual que SkiaSharp.Views.WindowsForms (OpenTK 3.x). -->
+		<NoWarn>$(NoWarn);NU1701</NoWarn>
+		<!-- Sin InternalsVisibleTo: el ejemplo solo puede usar la API publica,
+		     que es justo lo que queremos verificar en cada build. -->
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\..\FluentWinForms.Library\FluentWinForms.Library.csproj" />
+	</ItemGroup>
+
+</Project>

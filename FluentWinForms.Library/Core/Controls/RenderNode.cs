@@ -255,6 +255,30 @@ namespace FluentWinForms.Core
         [Browsable(false)] public Action<RenderNode>? OnHoverEnterAction { get; set; }
         [Browsable(false)] public Action<RenderNode>? OnHoverLeaveAction { get; set; }
 
+        /// <summary>
+        /// EN: Custom Skia drawing for this node, in DIPs and clipped to its rect.
+        /// ES: Dibujo Skia propio de este nodo, en DIPs y recortado a su rect.
+        /// </summary>
+        [Browsable(false)] public Action<FluentDrawContext>? DrawAction { get; set; }
+
+        /// <summary>
+        /// EN: When set, only points accepted by the predicate are hits (local DIPs).
+        /// ES: Si se define, solo los puntos aceptados por el predicado son impacto (DIPs locales).
+        /// </summary>
+        [Browsable(false)] public Func<PointF, bool>? HitTestPredicate { get; set; }
+
+        /// <summary>
+        /// EN: Pointer events for this node. Null keeps the classic click-only behavior.
+        /// ES: Eventos de puntero de este nodo. Null mantiene el clic clásico.
+        /// </summary>
+        [Browsable(false)] public Action<FluentPointerEvent>? PointerHandler { get; set; }
+
+        /// <summary>
+        /// EN: Draws <see cref="DrawAction"/> after the children instead of before the text.
+        /// ES: Dibuja <see cref="DrawAction"/> después de los hijos en vez de antes del texto.
+        /// </summary>
+        [Browsable(false)] public bool DrawOverChildren { get; set; }
+
         public RenderNode()
         {
             Padding = new ModernPadding(0);

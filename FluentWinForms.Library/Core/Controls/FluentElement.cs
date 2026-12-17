@@ -10,7 +10,7 @@ namespace FluentWinForms.Custom_Controls
     [Description("Control Fluent universal. Usa .Design() para configurarlo con la Fluent API.")]
     public class FluentElement : ModernControlBase
     {
-        internal override AccessibleRole AccessibilityRole => AccessibleRole.PushButton;
+        protected override AccessibleRole AccessibilityRole => AccessibleRole.PushButton;
 
         public FluentElement()
         {

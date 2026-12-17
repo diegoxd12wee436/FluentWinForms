@@ -32,7 +32,7 @@ namespace FluentWinForms.Core
         // 🔥 INYECCIÓN CACHÉ PRO: Mata la fuga de memoria y soporta Cursiva (Italic)
         private static readonly ConcurrentDictionary<(string family, bool bold, bool italic), SKTypeface> _typefaceCache = new();
 
-        protected static SKTypeface GetOrCreateTypeface(string family, bool bold, bool italic)
+        protected internal static SKTypeface GetOrCreateTypeface(string family, bool bold, bool italic)
         {
             var key = (family, bold, italic);
             return _typefaceCache.GetOrAdd(key, k =>
@@ -514,6 +514,8 @@ namespace FluentWinForms.Core
         {
             if (disposing)
             {
+                // Si se libera a mitad de un arrastre, el handler recibe Canceled.
+                CancelPointer();
                 UnhookOverlayAttach();
                 // 🔥 FIX TEMAS: Limpiamos la suscripción para evitar Memory Leaks
                 AppTheme.ThemeChanged -= OnThemeChanged;
